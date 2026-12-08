@@ -30,6 +30,7 @@ uPCIe along; see {doc}`build-and-test`.
 :maxdepth: 2
 :caption: Reference
 
+upcie_ipc
 api
 build-and-test
 ```

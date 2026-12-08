@@ -1,7 +1,8 @@
 # API reference
 
 The reference below is generated from the header doc-comments with Doxygen and
-Breathe.
+Breathe. The protocol the headers implement is specified in {doc}`upcie_ipc`,
+which also renders the messages of `upcie_ipc_msg.h`.
 
 ## upcie_ipc_all.h
 
