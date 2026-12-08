@@ -33,6 +33,7 @@ extern "C" {
 #endif
 
 #include <upcie/upcie_ring.h>
+#include <upcie/upcie_ipc_msg.h>
 
 #ifdef __cplusplus
 }
