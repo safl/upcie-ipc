@@ -7,3 +7,8 @@ Breathe.
 
 ```{doxygenfile} upcie/upcie_ipc_all.h
 ```
+
+## upcie_ring.h
+
+```{doxygenfile} upcie/upcie_ring.h
+```

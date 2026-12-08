@@ -28,4 +28,14 @@
 #include <sys/un.h>
 #include <time.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include <upcie/upcie_ring.h>
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif // __UPCIE_IPC_ALL_H

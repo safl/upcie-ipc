@@ -1,3 +1,18 @@
+# Tests that need no device, no hugepages and no elevated privilege, so they
+# can run anywhere 'meson test' runs
+hwfree_sources = files(
+  'test_upcie_ring.c',
+  'test_upcie_ring_alone.c',
+)
+foreach src : hwfree_sources
+  exe = executable(
+    fs.stem(src),
+    src,
+    dependencies: upcie_ipc_dep,
+    install: true,
+  )
+  test(fs.stem(src), exe)
+endforeach
 
 # uPCIe's headers, for the tests below that run a compiler of their own
 upcie_incdir = upcie_dep.get_variable(pkgconfig: 'includedir', internal: 'includedir')
@@ -16,4 +31,20 @@ if zig.found()
       meson.current_source_dir() / 'test_musl_headers.c',
     ],
   )
+endif
+
+# upcie_ring.h as OpenCL C, as a GPU kernel includes it
+clang = find_program('clang', required: false)
+if clang.found()
+  foreach std : ['CL1.2', 'CL3.0']
+    test(
+      'test_upcie_ring_opencl_' + std.replace('.', ''),
+      clang,
+      args: [
+        '-x', 'cl', '-cl-std=' + std, '-fsyntax-only', '-Werror',
+        '-I', meson.project_source_root() / 'include',
+        meson.current_source_dir() / 'test_upcie_ring.cl',
+      ],
+    )
+  endforeach
 endif

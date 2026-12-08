@@ -45,6 +45,7 @@ if not get_option('skip-install')
   install_headers(
     [
       'include/upcie/upcie_ipc_all.h',
+      'include/upcie/upcie_ring.h',
     ],
     subdir: 'upcie'
   )
