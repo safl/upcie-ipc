@@ -6,6 +6,7 @@ hwfree_sources = files(
   'test_upcie_ring_alone.c',
   'test_upcie_server.c',
   'test_upcie_server_listen.c',
+  'test_upcie_server_report.c',
   'test_upcie_server_status.c',
 )
 foreach src : hwfree_sources
