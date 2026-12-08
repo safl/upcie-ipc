@@ -7,6 +7,7 @@ hwfree_sources = files(
   'test_upcie_ipc_mem.c',
   'test_upcie_channel.c',
   'test_upcie_server.c',
+  'test_upcie_server_fuzz.c',
   'test_upcie_server_hotplug.c',
   'test_upcie_server_listen.c',
   'test_upcie_server_report.c',
