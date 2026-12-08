@@ -22,6 +22,14 @@ foreach src : hwfree_sources
   test(fs.stem(src), exe)
 endforeach
 
+# A program to be pointed at an NVMe controller, driven by the tasks under cijoe/
+executable(
+  'test_upcie_server_nvme',
+  'test_upcie_server_nvme.c',
+  dependencies: upcie_ipc_dep,
+  install: true,
+)
+
 # uPCIe's headers, for the tests below that run a compiler of their own
 upcie_incdir = upcie_dep.get_variable(pkgconfig: 'includedir', internal: 'includedir')
 

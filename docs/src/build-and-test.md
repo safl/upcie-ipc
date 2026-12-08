@@ -9,7 +9,9 @@ make config        # meson setup builddir
 make build         # meson compile -C builddir
 ```
 
-`meson test -C builddir` runs the tests that need no device.
+`meson test -C builddir` runs the tests that need no device. The test of a
+server driving an NVMe controller, `test_upcie_server_nvme`, is run by the
+guest-based tests below.
 
 ## From a Meson project
 
