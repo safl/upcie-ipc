@@ -25,6 +25,9 @@ The headers install into `include/upcie/` beside uPCIe's own:
 `upcie_ipc.h`
 : The client: connect, attach to a device, map memory, allocate queue pairs.
 
+`upcie_ipc_mem.h`
+: The client's view of the server's heap and of the memory it maps.
+
 `upcie_server.h`
 : A server base that answers the protocol and calls a driver of the device
   class for what is particular to it.
