@@ -46,6 +46,7 @@ if not get_option('skip-install')
     [
       'include/upcie/upcie_ipc_all.h',
       'include/upcie/upcie_ring.h',
+      'include/upcie/upcie_ipc_msg.h',
     ],
     subdir: 'upcie'
   )

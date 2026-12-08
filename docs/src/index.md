@@ -19,6 +19,9 @@ The headers install into `include/upcie/` beside uPCIe's own:
 : The layout of a ring shared by a producer and a consumer, which may be a
   device or a GPU kernel.
 
+`upcie_ipc_msg.h`
+: The messages of the protocol, with their layout asserted offset by offset.
+
 `upcie_ipc_all.h` includes uPCIe's umbrella header and then all of the above.
 A Meson project takes upcie-ipc with `dependency('upcie-ipc')`, which brings
 uPCIe along; see {doc}`build-and-test`.
