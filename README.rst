@@ -16,7 +16,9 @@ apart, and recovers what a client leaves behind when it goes away.
 The headers install into ``include/upcie/`` beside uPCIe's own:
 ``upcie_ring.h``, ``upcie_ipc_msg.h``, ``upcie_ipc.h``, ``upcie_ipc_mem.h``,
 ``upcie_server.h`` and ``upcie_ipc_conform.h``, and ``upcie_ipc_all.h``, which
-includes uPCIe's umbrella header and then all of them.
+includes uPCIe's umbrella header and then all of them. The programs
+``upcie-conform`` and ``upcie-ipc-perf`` install on the exec path of uPCIe's
+``upcie`` command, which runs them as ``upcie conform`` and ``upcie ipc-perf``.
 
 The protocol is specified in ``docs/src/upcie_ipc.md``. It is a draft at
 version 0.1, and each minor version may change it while the major version is
