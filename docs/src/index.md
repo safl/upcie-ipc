@@ -13,8 +13,13 @@ attaches to a device, maps its memory into the device's IOMMU address space,
 and gets the device's queues; the server keeps the device open, keeps clients
 apart, and recovers what a client leaves behind when it goes away.
 
-The headers install into `include/upcie/` beside uPCIe's own.
-`upcie_ipc_all.h` includes uPCIe's umbrella header.
+The headers install into `include/upcie/` beside uPCIe's own:
+
+`upcie_ring.h`
+: The layout of a ring shared by a producer and a consumer, which may be a
+  device or a GPU kernel.
+
+`upcie_ipc_all.h` includes uPCIe's umbrella header and then all of the above.
 A Meson project takes upcie-ipc with `dependency('upcie-ipc')`, which brings
 uPCIe along; see {doc}`build-and-test`.
 
