@@ -12,6 +12,10 @@ The headers install into ``include/upcie/`` beside uPCIe's own:
 ``upcie_ring.h`` and ``upcie_ipc_msg.h``, and ``upcie_ipc_all.h``, which
 includes uPCIe's umbrella header and then all of them.
 
+The protocol is specified in ``docs/src/upcie_ipc.md``. It is a draft at
+version 0.1, and each minor version may change it while the major version is
+0.
+
 Building
 --------
 
