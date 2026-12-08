@@ -45,6 +45,7 @@ uPCIe along; see {doc}`build-and-test`.
 :caption: Reference
 
 upcie_ipc
+tools
 api
 build-and-test
 ```

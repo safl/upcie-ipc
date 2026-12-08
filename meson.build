@@ -67,4 +67,5 @@ endif
 # A project taking upcie-ipc through a wrap gets the dependency, not the tests
 if not meson.is_subproject()
   subdir('tests')
+  subdir('tools')
 endif
