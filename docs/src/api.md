@@ -19,6 +19,11 @@ which also renders the messages of `upcie_ipc_msg.h`.
 ```{doxygenfile} upcie/upcie_ipc.h
 ```
 
+## upcie_ipc_mem.h
+
+```{doxygenfile} upcie/upcie_ipc_mem.h
+```
+
 ## upcie_server.h
 
 ```{doxygenfile} upcie/upcie_server.h
