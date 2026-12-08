@@ -32,6 +32,10 @@ The headers install into `include/upcie/` beside uPCIe's own:
 : A server base that answers the protocol and calls a driver of the device
   class for what is particular to it.
 
+`upcie_ipc_conform.h`
+: Checks of a server against the requirements of the protocol that a client
+  can observe.
+
 `upcie_ipc_all.h` includes uPCIe's umbrella header and then all of the above.
 A Meson project takes upcie-ipc with `dependency('upcie-ipc')`, which brings
 uPCIe along; see {doc}`build-and-test`.

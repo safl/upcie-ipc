@@ -28,3 +28,8 @@ which also renders the messages of `upcie_ipc_msg.h`.
 
 ```{doxygenfile} upcie/upcie_server.h
 ```
+
+## upcie_ipc_conform.h
+
+```{doxygenfile} upcie/upcie_ipc_conform.h
+```
