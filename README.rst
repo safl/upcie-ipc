@@ -9,8 +9,9 @@ and gets the device's queues; the server keeps the device open, keeps clients
 apart, and recovers what a client leaves behind when it goes away.
 
 The headers install into ``include/upcie/`` beside uPCIe's own:
-``upcie_ring.h`` and ``upcie_ipc_msg.h``, and ``upcie_ipc_all.h``, which
-includes uPCIe's umbrella header and then all of them.
+``upcie_ring.h``, ``upcie_ipc_msg.h``, ``upcie_ipc.h`` and ``upcie_server.h``,
+and ``upcie_ipc_all.h``, which includes uPCIe's umbrella header and then all of
+them.
 
 The protocol is specified in ``docs/src/upcie_ipc.md``. It is a draft at
 version 0.1, and each minor version may change it while the major version is

@@ -22,6 +22,13 @@ The headers install into `include/upcie/` beside uPCIe's own:
 `upcie_ipc_msg.h`
 : The messages of the protocol, with their layout asserted offset by offset.
 
+`upcie_ipc.h`
+: The client: connect, attach to a device, map memory, allocate queue pairs.
+
+`upcie_server.h`
+: A server base that answers the protocol and calls a driver of the device
+  class for what is particular to it.
+
 `upcie_ipc_all.h` includes uPCIe's umbrella header and then all of the above.
 A Meson project takes upcie-ipc with `dependency('upcie-ipc')`, which brings
 uPCIe along; see {doc}`build-and-test`.

@@ -1,6 +1,7 @@
 # Tests that need no device, no hugepages and no elevated privilege, so they
 # can run anywhere 'meson test' runs
 hwfree_sources = files(
+  'test_upcie_ipc.c',
   'test_upcie_ring.c',
   'test_upcie_ring_alone.c',
 )

@@ -13,3 +13,13 @@ which also renders the messages of `upcie_ipc_msg.h`.
 
 ```{doxygenfile} upcie/upcie_ring.h
 ```
+
+## upcie_ipc.h
+
+```{doxygenfile} upcie/upcie_ipc.h
+```
+
+## upcie_server.h
+
+```{doxygenfile} upcie/upcie_server.h
+```
