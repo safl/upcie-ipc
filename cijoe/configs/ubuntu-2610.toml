@@ -1,0 +1,20 @@
+# upcie-ipc cijoe configuration: Ubuntu 26.10 guest
+#
+# The release half of a guest config: which nosi image the QEMU guest boots.
+# Pass it before an IOMMU mode, e.g.:
+#
+#   cijoe tasks/guest_setup.yaml \
+#     --config configs/ubuntu-2610.toml \
+#     --config configs/iommu_disabled.toml \
+#     --config configs/system_imaging.toml \
+#     --config rigs/upcie-nvme.toml
+
+[os]
+name = "ubuntu"
+version = "26.10"
+
+# The nosi guest image, staged by system_imaging.diskimage_from_oras into the
+# system-imaging disk.path; the digest is the .img.gz layer's,
+# ubuntu-2610-headless:2026.W44
+[system-imaging.images.nosi-x86_64]
+oras.url = "oras://ghcr.io/refenv/nosi/ubuntu-2610-headless@sha256:79cb976c3c3abcf5d280a0a9199b9568cbfd6f7c5cdd46cdded833123d2bdc6e"
