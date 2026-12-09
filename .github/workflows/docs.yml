@@ -1,0 +1,74 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install pipx and Doxygen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pipx \
+            doxygen
+
+      - name: Install the docs tooling
+        run: |
+          pipx install ./docs/tooling
+          pipx ensurepath
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build HTML
+        working-directory: docs
+        run: upcie-ipc-docs-build-html
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: docs-html
+          path: docs/_build/html
+          if-no-files-found: error
+
+      # Uploaded here rather than in the deploy job: deploy-pages can list a run's
+      # artifacts before one uploaded earlier in the same job shows up.
+      - uses: actions/upload-pages-artifact@v5.0.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          path: docs/_build/html
+
+  deploy:
+    name: Deploy to GitHub Pages
+    # Deploy on pushes to main only; PR and dispatch builds stay artifacts-only.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || steps.retry.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v6.0.0
+
+      # The artifact listing that deploy-pages reads can lag the upload by
+      # more than the gap between the jobs, and a retry without a pause reads
+      # the same listing.
+      - id: deployment
+        uses: actions/deploy-pages@v5.0.1
+        continue-on-error: true
+
+      - if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+
+      - id: retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v5.0.1

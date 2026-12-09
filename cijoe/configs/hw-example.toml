@@ -1,0 +1,55 @@
+# upcie-ipc cijoe configuration: a real machine reached over SSH (no QEMU)
+#
+# Pair with tasks/deploy.yaml to build and install upcie-ipc on the target, then
+# tasks/test.yaml (or a targeted run) to exercise it on real hardware:
+#
+#   make gen-artifacts
+#   cijoe tasks/deploy.yaml --config configs/hw-example.toml
+#   cijoe tasks/test.yaml   --config configs/hw-example.toml
+#
+# For the iommufd / dma-buf path the target kernel must boot with an enforcing
+# IOMMU (intel_iommu=on or amd_iommu=on) and expose /dev/iommu and udmabuf; the
+# IOAS_MAP_FILE path needs kernel ~6.14+ (older falls back to the -ENOSYS stub).
+#
+# For GPU-direct (CUDA or ROCm) the GPU driver stack is set up via AiSIO
+# (github.com/xnvme/aisio), not by uPCIe.
+#
+# cijoe.default_target is where cijoe.run() goes; point the target at the machine.
+
+# SSH options are passed verbatim to paramiko; see https://www.paramiko.org/
+[cijoe]
+default_target = "target"
+
+[cijoe.targets.target.ssh]
+hostname = "CHANGEME"        # the target's hostname or IP
+port = 22
+username = "root"
+# One of password or key_filename:
+# password = "..."
+# key_filename = "{{ local.env.HOME }}/.ssh/id_ed25519"
+
+[cijoe.task]
+fail_fast = true
+
+[os]
+name = "ubuntu"
+version = "26.04"
+
+[build.compiler]
+bin = "gcc"
+
+[upcie.repository]
+remote = "https://github.com/safl/upcie-ipc.git"
+path = "{{ local.env.HOME }}/git/upcie-ipc"
+
+# The device under test: the target's spare NVMe.
+[upcie.dut]
+nvme_bdf = "0000:01:00.0"
+
+# Optional GPU peer used by the NVMe -> VRAM smoketests. Point at any
+# vfio-pci-capable GPU on the target; set bar_size to the actual BAR
+# size (larger with ReBAR on).
+[upcie.peer_gpu]
+bdf = "0000:02:00.0"
+bar_index = 0
+bar_size = "0x40000000"

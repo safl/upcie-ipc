@@ -1,0 +1,3 @@
+option('debug-logging', type: 'feature', value: 'auto')
+option('skip-install', type: 'boolean', value: false,
+       description: 'as a subproject: install neither the headers nor upcie-ipc.pc')

@@ -1,0 +1,72 @@
+# upcie-ipc cijoe configuration: IOMMU enabled (vfio-pci and iommufd target)
+#
+# Drives the QEMU guest with an enforcing intel-iommu so devices can be used
+# through vfio-pci and mapped via the iommufd /dev/iommu API. Pair with
+# a release and system_imaging.toml, e.g.:
+#
+#   cijoe tasks/guest_setup.yaml \
+#     --config configs/ubuntu-2604.toml \
+#     --config configs/iommu_enabled.toml \
+#     --config configs/system_imaging.toml
+#
+# The guest kernel must boot with 'intel_iommu=on iommu=pt' for vfio-pci to
+# attach. For the IOMMU-disabled (uio_pci_generic) counterpart see
+# iommu_disabled.toml.
+
+# The SSH options are passed verbatim to paramiko; see https://www.paramiko.org/
+[cijoe]
+default_target = "root"
+
+[cijoe.targets.root.ssh]
+username = "root"
+password = "root"
+hostname = "localhost"
+port = 4200
+
+# Operator account on nosi images; used by root_unlock. Inert when root SSH
+# already works (fork-based guest, or pre-unlocked images).
+[cijoe.targets.odus.ssh]
+username = "odus"
+password = "odus.321"
+hostname = "localhost"
+port = 4200
+
+[cijoe.task]
+fail_fast = true
+
+[build.compiler]
+bin = "gcc"
+
+[upcie.repository]
+remote = "https://github.com/safl/upcie-ipc.git"
+path = "{{ local.env.HOME }}/git/upcie-ipc"
+
+# Device under test: the NVMe the guest exposes (see rigs/upcie-nvme.toml).
+[upcie.dut]
+nvme_bdf = "0000:01:00.0"
+
+# Used by: the qemu.*.py scripts
+[qemu]
+img_bin = "qemu-img"
+default_guest = "nosi_amd64"
+default_systemimage = "nosi-x86_64"
+
+[qemu.systems.x86_64]
+bin = "qemu-system-x86_64"
+
+# Used by: qemu.guest_initialize, and systems_devenv.rig_guest_start and rig_guest_kill
+[qemu.guests.nosi_amd64]
+path = "{{ local.env.HOME }}/guests/nosi-amd64"
+system_label = "x86_64"
+
+# Keyword arguments: joined onto the form: "-cpu host -smp 4 -m 4" etc.
+system_args.kwa = {cpu = "host", smp = 4, m = "6G", accel = "kvm"}
+
+# Raw arguments: passed without modification to qemu-system-{arch}
+system_args.raw = """\
+-M "type=q35,kernel_irqchip=split" \
+-device "intel-iommu,pt=on,intremap=on,caching-mode=on" \
+"""
+
+# TCP_FORWARD: Setup ssh forward from host to guest
+system_args.tcp_forward = {host = 4200, guest = 22}
