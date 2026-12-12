@@ -729,9 +729,17 @@ test_memory_without_fd_is_reported_by_its_addresses(void)
 		return -1;
 	}
 
-	// The first page is only read, so it maps the shared zero page; the second is untouched
-	if (*(volatile uint8_t *)buf || hostmem_pagemap_virt_to_phys(buf, &zero)) {
-		printf("# FAILED: hostmem_pagemap_virt_to_phys() of the zero page\n");
+	// The first page is only read, so it maps the shared zero page; the second is untouched.
+	// Where the kernel hides physical addresses, hostmem_pagemap_virt_to_phys() returns -EPERM
+	// and leaves zero at 0.
+	if (*(volatile uint8_t *)buf) {
+		printf("# FAILED: an untouched page reads nonzero\n");
+		goto out;
+	}
+	err = hostmem_pagemap_virt_to_phys(buf, &zero);
+	if (err && (err != -EPERM)) {
+		printf("# FAILED: hostmem_pagemap_virt_to_phys() of the zero page; err(%d)\n",
+		       err);
 		goto out;
 	}
 	err = upcie_ipc_mem_register(&mem, buf, nbytes, -1, 0, rw);
