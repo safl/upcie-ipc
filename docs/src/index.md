@@ -11,9 +11,10 @@ is a process that owns PCIe devices. The protocol specifies how the device
 server lets other processes, the clients, drive the devices. The libraries
 implement the protocol on top of [uPCIe](https://github.com/safl/upcie). A
 client attaches to a device, maps the client's memory into the device's IOMMU
-address space, and gets the device's queues. The server keeps the device open,
-keeps clients apart, and releases what a client held when the client
-disconnects or dies.
+address space, and drives the device directly or through channels. The server
+keeps the device open, checks that each request names a device the client is
+attached to and memory the client mapped, and releases what a client held when
+the client disconnects or dies.
 
 upcie-ipc installs its headers into `include/upcie/`, beside uPCIe's headers:
 
@@ -25,14 +26,15 @@ upcie-ipc installs its headers into `include/upcie/`, beside uPCIe's headers:
 : The messages of the protocol, with their layout asserted offset by offset.
 
 `upcie_ipc.h`
-: The client: connect, attach to a device, map memory, allocate queue pairs.
+: The client: connect, attach to a device, map memory, allocate heap memory,
+  create channels.
 
 `upcie_ipc_mem.h`
 : The client's view of the server's heap and of the memory the client maps.
 
 `upcie_server.h`
-: A server base that answers the protocol and calls a driver of the device
-  class for what is particular to the device class.
+: A server base that answers the protocol and calls the domain,
+  `struct upcie_server_domain`, for what is particular to the device class.
 
 `upcie_ipc_conform.h`
 : Checks of a server against those requirements of the protocol that a

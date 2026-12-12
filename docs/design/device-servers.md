@@ -178,9 +178,9 @@ region returns `EBUSY`. The server keeps the regions of a client that dies
 pinned until the device has completed that client's I/O. A channel has a
 credit per entry of its completion ring, and a request holds one credit until
 the client has taken the request's completion, so the server never waits for
-a client. The domain
-takes fewer of a channel's requests at a time when the device's queue is to be
-shared out.
+a client. When channels share one
+queue of the device, the domain takes fewer requests from each channel at a
+time, so that every channel gets a share of the queue.
 
 Each ring is single-producer and single-consumer, with the head and the tail
 on cache lines of their own and entries of a fixed size. Every entry carries a
@@ -303,8 +303,8 @@ in use (`blockdev_in_use()`); a GPU tool checks the card's own state. The
 `struct upcie_aspace` in `upcie_aspace.h` is one iommufd IOAS, one type1
 container, or none under `uio_pci_generic`. The address space is opened
 before the devices in it, since vfio attaches a device to an address space
-when vfio opens the device. The address space is opened with the memory that
-its devices reach, carved at the open. One or more devices are opened into
+when vfio opens the device. `upcie_aspace_open()` allocates
+hugepage memory for the devices of the address space and maps the memory. One or more devices are opened into
 the address space; the devices of one IOMMU group go into the same address
 space. The address space grows by more hugepage memory, through
 `upcie_aspace_mem_alloc()`, and by dma-bufs, through
@@ -499,9 +499,10 @@ mapper is set yet, and clients use the heap.
 
 `struct upcie_server_domain` holds the domain's name and its callbacks:
 `handle` for `UPCIE_IPC_OP_DOMAIN`, `release`, `status` for the domain's
-blob, and `region_info` and `reset`, which take the place of the base's
-where a domain sets them, as one with queues on the device has to before a
-reset. Each connection carries one pointer for the domain's state.
+blob, and `region_info` and `reset`. A `region_info` or `reset` that the
+domain sets replaces the base's handling. A domain with queues on the device
+sets `reset`, so that the domain deletes the queues before the device
+resets. Each connection carries one pointer for the domain's state.
 
 The base answers the other operations itself. The base checks `dev_index`,
 answers region information and reset with `EPERM` for a client not attached
