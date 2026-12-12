@@ -6,36 +6,40 @@
 upcie-ipc: the uPCIe device server protocol
 ===========================================
 
-upcie-ipc is the protocol by which a process that owns PCIe devices, a device
-server, lets other processes drive them, and a set of header-only C libraries
-that implement it on top of `uPCIe <https://github.com/safl/upcie>`_. A client
-attaches to a device, maps its memory into the device's IOMMU address space,
-and gets the device's queues; the server keeps the device open, keeps clients
-apart, and recovers what a client leaves behind when it goes away.
+upcie-ipc is a protocol and a set of header-only C libraries. A device server
+is a process that owns PCIe devices. The protocol specifies how the device
+server lets other processes, the clients, drive the devices. The libraries
+implement the protocol on top of `uPCIe <https://github.com/safl/upcie>`_. A
+client attaches to a device, maps the client's memory into the device's IOMMU
+address space, and gets the device's queues. The server keeps the device open,
+keeps clients apart, and releases what a client held when the client
+disconnects or dies.
 
-The headers install into ``include/upcie/`` beside uPCIe's own:
+upcie-ipc installs its headers into ``include/upcie/``, beside uPCIe's headers:
 ``upcie_ring.h``, ``upcie_ipc_msg.h``, ``upcie_ipc.h``, ``upcie_ipc_mem.h``,
-``upcie_server.h`` and ``upcie_ipc_conform.h``, and ``upcie_ipc_all.h``, which
-includes uPCIe's umbrella header and then all of them. The programs
+``upcie_server.h``, ``upcie_ipc_conform.h`` and ``upcie_ipc_all.h``.
+``upcie_ipc_all.h`` includes uPCIe's umbrella header and then the other six
+headers. The programs
 ``upcie-conform`` and ``upcie-ipc-perf`` install on the exec path of uPCIe's
 ``upcie`` command, which runs them as ``upcie conform`` and ``upcie ipc-perf``.
 
-The protocol is specified in ``docs/src/upcie_ipc.md``. It is a draft at
-version 0.1, and each minor version may change it while the major version is
-0.
+The protocol is specified in ``docs/src/upcie_ipc.md``. The protocol is a draft
+at version 0.1. While the major version is 0, each minor version may change
+the protocol.
 
 Building
 --------
 
-upcie-ipc builds with Meson and takes uPCIe through ``dependency('upcie')``,
-installed or from ``subprojects/upcie.wrap``::
+upcie-ipc builds with Meson and takes uPCIe through ``dependency('upcie')``.
+Meson finds an installed uPCIe, or falls back to the uPCIe that
+``subprojects/upcie.wrap`` names::
 
     meson setup builddir
     meson compile -C builddir
     meson test -C builddir
 
-A Meson project takes upcie-ipc with ``dependency('upcie-ipc')``, which brings
-uPCIe along.
+A Meson project takes upcie-ipc with ``dependency('upcie-ipc')``. That
+dependency includes the uPCIe dependency.
 
 Documentation
 -------------

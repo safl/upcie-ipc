@@ -1,6 +1,6 @@
 # Device servers on a shared uPCIe layer
 
-Status: a plan. Of it, the protocol of section 3 and the server base of
+Status: a plan. The protocol of section 3 and the server base of
 section 4 are implemented. Every name this plan introduces
 is marked "(proposed)" where it first appears. Every other identifier was
 read in the code at these revisions: uPCIe `main` at 9f6780c and the branch
@@ -15,8 +15,8 @@ a description of upcie-ipc.
 ## Goal
 
 A device server is a process that holds a PCIe device bound to `vfio-pci` or
-`uio_pci_generic` and lets other processes, its clients, use it. Three use
-cases need one:
+`uio_pci_generic` and lets other processes, its clients, use the device.
+Three use cases need a device server:
 
 * Storage: an NVMe controller, served by xNVMe's HOMI server.
 * Networking: an RDMA NIC, for urdma.
@@ -29,8 +29,8 @@ releasing what a client held when it disconnects or dies, and reporting
 status. uPCIe implements that work in one place. Each server adds what is
 specific to its device: NVMe queues and admin commands, GPU contexts and
 work, NIC queue pairs and keys. This plan calls that part the server's
-domain. uPCIe does not model the domain. It carries the domain's messages as
-an opaque payload that the server interprets.
+domain. uPCIe does not model the domain. uPCIe carries the domain's messages
+as an opaque payload that the server interprets.
 
 ## 1. Three ways a server shares a device
 
@@ -52,7 +52,7 @@ reachable by every controller. HOMI runs one reader thread and one thread per
 controller. `cplane_serve_owe()` queues queue, admin and memory-registration
 requests to the controller's thread, and that thread
 (`cplane_serve_admin_main()`) answers them. HOMI admits only clients that run
-under its own uid (`xnvme_be_upcie_cplane_peer_check(sock, 0)`). It listens
+under HOMI's uid (`xnvme_be_upcie_cplane_peer_check(sock, 0)`). HOMI listens
 on `/tmp/xnvme-homi-<id>.sock`.
 
 This arrangement requires of the layer: more than one device in one address
@@ -60,7 +60,7 @@ space; an IOVA policy of "IOVA equals the virtual address"; handing a client
 the address-space descriptor and a whole BAR; and the three backends, vfio
 cdev with iommufd, vfio type1 and `uio_pci_generic`.
 
-What the arrangement lacks today is a record of client mappings. The
+The storage arrangement has no record of client mappings today. The
 `nvme_cplane.h` header says of a client's own mappings that "the server
 neither hears of them nor removes them", and that a client that dies "leaves
 them until the address space goes".
@@ -73,27 +73,28 @@ a memfd sealed against shrinking, or as a dma-buf, and the server maps it
 into the GPU's address space at an IOVA the server allocates. Every
 operation passes through the server, from memory registration to batches of
 work. Because every operation passes through the server, the server can
-count the memory each client pins and the bytes it moves, and can export a
-range of VRAM to a client as a dma-buf.
+count the memory each client pins and the bytes each client moves, and can
+export a range of VRAM to a client as a dma-buf.
 
 This arrangement requires of the layer one device per server, with an
 address space of its own and IOVAs confined to a window the server gives
 (`iommufd_ioas_allow_iovas()`). It requires registration of memory passed as
 a descriptor and mapped by the server, and export of a BAR range as a
-dma-buf (`vfio_device_bar_export_dmabuf()`). Its messages have to be of any
+dma-buf (`vfio_device_bar_export_dmabuf()`). Messages have to be of any
 length, since a batch of work is larger than the 80-byte payload of
 `struct nvme_cplane_msg`, and the server has to send messages no request
-asked for, for events and faults. It admits more than one uid with full
-access, admits observers who may read status and nothing else, and limits
-what each uid pins. It needs an open that does not reset the device:
-`vfio-pci` resets a function on open when its `reset_method` is set, so a
-GPU server has to clear `reset_method` before it opens the card. The vfio
-cdev with iommufd is the only backend it needs.
+asked for, for events and faults. The server admits more than one uid with
+full access, admits observers who may read status and nothing else, and
+limits what each uid pins. The server needs an open that does not reset the
+device: `vfio-pci` resets a function on open when the function's
+`reset_method` is set, so a GPU server has to clear `reset_method` before the
+server opens the card. The vfio cdev with iommufd is the only backend the
+arrangement needs.
 
 ### Networking: the client holds part of the device
 
 urdma today uses a NIC that the kernel drives, through libibverbs
-(`include/urdma_verbs.h`). Its README names the next step: a user-space
+(`include/urdma_verbs.h`). urdma's README names the next step: a user-space
 driver for a NIC bound to `vfio-pci`, sharing one iommufd address space with
 an NVMe controller and with GPU memory. The first candidate is AMD Pensando's
 ionic.
@@ -105,8 +106,8 @@ and maps that page of the doorbell BAR into the process, and no other
 doorbell page. It allocates protection-domain ids (`ionic_get_pdid()`) and
 memory-region ids (`ionic_get_mrid()`) from pools of the device. It creates
 a memory region by an admin command (`IONIC_V1_ADMIN_CREATE_MR`) that
-carries a table of the region's DMA addresses. Its event queues each signal
-through an interrupt.
+carries a table of the region's DMA addresses. Each of the driver's event
+queues signals through an interrupt.
 
 In this arrangement the client holds its doorbell page and the memory of its
 queues, and the server holds the admin queue, the keys and the address space.
@@ -120,7 +121,7 @@ A NIC server starts in the storage arrangement: clients of the server's own
 uid, given the whole BAR. A grant of one BAR page becomes a core operation
 only after it is shown, on Linux 6.19 or later in a guest with an IOMMU, that
 a process can mmap one page of a dma-buf that `vfio-pci` exports from a BAR.
-At fd179f8a05be that is not possible: `vfio_pci_dmabuf_ops` in
+At fd179f8a05be a process cannot mmap such a dma-buf: `vfio_pci_dmabuf_ops` in
 `drivers/vfio/pci/vfio_pci_dmabuf.c` has no `.mmap`, and
 `dma_buf_mmap_internal()` returns `-EINVAL` for a dma-buf without one. The
 grant therefore needs a kernel change first. Which doorbell page belongs to
@@ -131,13 +132,15 @@ which client is state of the NIC domain.
 The storage arrangement is safe only among clients that trust each other. A
 device trusts its queues, its doorbells and every address in a command it
 fetches, and whoever writes those decides where the device reads and writes.
-A HOMI client writes all three. It holds all of BAR0, so it can write every
-queue's doorbell, and its commands carry IOVAs, which can name any page of the
-address space, the server's heap and other clients' memory included. Mapping
+A HOMI client writes all three. The client holds all of BAR0, so the client
+can write every queue's doorbell. The client's commands carry IOVAs, which can
+name any page of the address space, the server's heap and other clients'
+memory included. Mapping
 less of BAR0 does not help: an NVMe controller places its doorbells
 `4 << CAP.DSTRD` bytes apart (`NVME_CAP_STRIDE()` in `include/linux/nvme.h`),
 so with `CAP.DSTRD` 0 every doorbell of the controller lies in one 4 KiB page.
-No check the server makes holds once a client writes to the device itself.
+A check that the server makes does not cover what a client writes to the
+device directly.
 HOMI is safe today because it admits only clients of its own uid.
 
 A device can be shared with clients that do not trust each other if each client
@@ -152,28 +155,30 @@ by PASID. The IOMMU then gives each client an address space of its own: vfio's
 cdev attaches a PASID to an IOAS with `VFIO_DEVICE_ATTACH_IOMMUFD_PT` and the
 flag `VFIO_DEVICE_ATTACH_PASID`. The device keeps the partitions' queues and
 doorbells apart, and the client submits to the device directly. The server
-creates the partitions and assigns them. This is the only arrangement that is
-both delegated and safe, and it depends on the device.
+creates the partitions and assigns them. The partitioned arrangement is the
+only arrangement that is both delegated and safe, and the partitioned
+arrangement depends on the device.
 
 In the mediated arrangement the server owns the queues, the doorbells and the
 PRP lists, in memory no client maps. A client places requests in a submission
 ring in shared memory. The server copies each entry, checks the
 copy, translates it into an NVMe submission entry, and writes the doorbell
-once per batch. It reaps the completion queue and places completions in the
-client's completion ring. Data is not copied: buffers stay in
+once per batch. The server reaps the completion queue and places completions
+in the client's completion ring. Data is not copied: buffers stay in
 client memory mapped into the address space. A request names its buffer by a
 region handle, an offset and a length, never by an address. The handle is an
-index into the client's region table, which the server holds, and
+index into the client's region table, which the server holds. The handle
 carries a generation number, so that translation is a bounds check and an
 addition. The server checks that the opcode is on the list the domain set for
 the client, that the namespace and the LBA range are within the client's
 grant, that the length matches the LBA count and the controller's MDTS, that
 the handle's generation is current, and that the offset and length lie within
-the region. A region with I/O in flight stays pinned, and an unmap of it
-returns `EBUSY`. The server keeps the regions of a client that dies pinned
-until the device has completed that client's I/O. A channel has a credit per
-entry of its completion ring, and a request holds one until the client has
-taken its completion, so the server never waits for a client. The domain
+the region. A region with I/O in flight stays pinned, and an unmap of that
+region returns `EBUSY`. The server keeps the regions of a client that dies
+pinned until the device has completed that client's I/O. A channel has a
+credit per entry of its completion ring, and a request holds one credit until
+the client has taken the request's completion, so the server never waits for
+a client. The domain
 takes fewer of a channel's requests at a time when the device's queue is to be
 shared out.
 
@@ -181,9 +186,10 @@ Each ring is single-producer and single-consumer, with the head and the tail
 on cache lines of their own and entries of a fixed size. Every entry carries a
 tag, and completions arrive in any order. This is the model of PCIe 6.x
 Unordered I/O: every request completes with its tag, and a requester that
-needs order waits for a completion. The socket stays the control path: it
-sets the rings up, passing their memory as a memfd and a socket pair per
-channel, which carries the wake-ups when a ring is idle. An eventfd shared
+needs order waits for a completion. The socket stays the control path.
+Messages on the socket set the rings up and pass, per channel, the rings'
+memory as a memfd and a socket pair. The socket pair carries the wake-ups when
+a ring is idle. An eventfd shared
 with a client would let the client block the server's write to it. A socket message
 per I/O does not scale. On the Ryzen 7
 7840U below, `docs/design/bench/ipc_bench.c` sent 0.87M to 0.90M 64-byte
@@ -196,8 +202,8 @@ The figures in this section and the next are the minimum and maximum of six
 runs, in two sets of three, of `cijoe/tasks/bench_rings.yaml` and
 `cijoe/tasks/bench_nvme_mediation.yaml`, the latter with the matrix in
 `cijoe/configs/bench-epyc-02.toml`. The NVMe benchmark ran on uPCIe's NVMe
-driver, which moved to xNVMe; uPCIe has it, its task and its matrix up to
-62b57da1.
+driver, which moved to xNVMe; uPCIe has the driver, the benchmark's task and
+the benchmark's matrix up to 62b57da1.
 
 The cost of mediation was measured twice. `docs/design/bench/mediate_bench.c`
 runs clients, one server and, per client, a stand-in for the device, each
@@ -226,7 +232,8 @@ clients submitting directly, which spent 242 to 273 ns of their own cores per
 I/O, and 13.1M to 15.2M IOPS through one mediating server core, which was
 fully occupied at 66 to 76 ns per I/O. Clients submitting directly that waited 10 to 20 us
 after each pass reached 16.0M IOPS, the four controllers' 4.0M each, at 41
-to 49 ns per I/O, so one mediating core, not the controllers, set the 15M.
+to 49 ns per I/O, so the one mediating core, not the controllers, limited the
+mediated rate to 15M IOPS.
 
 The cost per I/O on either side falls as batches grow. At that load the
 server completed 450 to 1024 I/Os per pass over its clients and wrote a
@@ -238,7 +245,8 @@ Little's law the mean latency fell from 75 to 82 us to 64 us as throughput rose.
 equal batches direct submission costs less than mediation, 41 to 49 ns
 against 66 to 76 ns per I/O. When completions trickle in, as at 4 KiB, the
 server polls nearly empty queues and spends 290 to 565 ns per I/O, which
-measures its polling and not its capacity. When the server waited between
+measures the server's polling and not the server's capacity. When the server
+waited between
 passes so that 4 KiB completions collected into batches of 54 per queue, a
 client on the server's L3 cache lowered the server's cost from 79 to 87 ns
 per I/O to 49 to 55 ns, against 44 to 45 ns for the client submitting
@@ -282,10 +290,10 @@ vfio-pci does, also under `uio_pci_generic`. A BAR is resized through
 Device servers never bind or unbind drivers. The layer provides the helpers
 that binding needs, for the programs that do bind: setting
 `driver_override`, unbinding, binding, checking the IOMMU group, and listing
-the processes that hold a device. xNVMe has these as `rebind()`,
+the processes that hold a device. xNVMe has these helpers as `rebind()`,
 `group_ok()` and `proc_holding()` in `lib/platform/linux/xnvme_driver_linux.c`,
 and a tool that moves a GPU from its vendor driver to `vfio-pci` needs the
-same. The checks of whether a device may be taken stay with the caller.
+same helpers. The checks of whether a device may be taken stay with the caller.
 xNVMe returns an error when asked to unbind a controller whose namespace is
 in use (`blockdev_in_use()`); a GPU tool checks the card's own state. The
 `upcie` command of section 5 binds with these helpers.
@@ -293,12 +301,14 @@ in use (`blockdev_in_use()`); a GPU tool checks the card's own state. The
 ### The address space
 
 `struct upcie_aspace` in `upcie_aspace.h` is one iommufd IOAS, one type1
-container, or none under `uio_pci_generic`. It is opened before its devices,
-since vfio attaches a device to an address space as it opens it, and with
-the memory its devices reach, carved at the open. One or more devices are
-opened into it; the devices of one IOMMU group go into the same address
-space. It grows by more hugepage memory, `upcie_aspace_mem_alloc()`, and by
-dma-bufs, `upcie_aspace_dmabuf_map()`, the BAR of a peer device say. Memory
+container, or none under `uio_pci_generic`. The address space is opened
+before the devices in it, since vfio attaches a device to an address space
+when vfio opens the device. The address space is opened with the memory that
+its devices reach, carved at the open. One or more devices are opened into
+the address space; the devices of one IOMMU group go into the same address
+space. The address space grows by more hugepage memory, through
+`upcie_aspace_mem_alloc()`, and by dma-bufs, through
+`upcie_aspace_dmabuf_map()`, for example the BAR of a peer device. Memory
 is mapped at an IOVA equal to its address, or allocated inside a window the
 server gives. Mapping a range that overlaps one already mapped fails. A
 server owns one address space for its devices, and may add one per client
@@ -312,26 +322,28 @@ memory; import of a dma-buf through `IOMMU_IOAS_MAP_FILE`, through
 module; and export of a BAR range as a dma-buf. Host memory is registered in
 one of two ways. A client that holds the address-space descriptor maps the
 memory itself and reports the IOVA and length to the server. A client that
-does not hold it passes the memory as a descriptor, and the server maps it.
+does not hold the address-space descriptor passes the memory as a descriptor,
+and the server maps the memory.
 Every registration has an owning client, and the layer removes a client's
 registrations when the client disconnects or dies.
 
-The client's half is `upcie_ipc_mem.h`, so xNVMe, a GPU device server and urdma do not each
-write it. It attaches to the devices of one connection, maps the heap once
+The client's half is `upcie_ipc_mem.h`, so xNVMe, a GPU device server and
+urdma do not each write the client's half. `upcie_ipc_mem.h` attaches to the
+devices of one connection, maps the heap once
 for all of them, chooses between the two ways for each registration, and puts
 the heap's translation and every registration's into the registry of one
 dmamem. A command then translates any buffer with one table load, wherever its
 memory came from, and memory is mapped once however many registrations fall
 inside it. What stays in a client
-is its own API: xNVMe's `xnvme_buf_register()`, its reference counts per
-address and its alignment rules.
+is the client's own API: xNVMe's `xnvme_buf_register()`, xNVMe's reference
+counts per address and xNVMe's alignment rules.
 
 ## 3. The protocol
 
 `include/upcie/upcie_ipc.h` (prefix `upcie_ipc_`) defines the protocol
 between a client and any device server, and `include/upcie/upcie_server.h`
 (prefix `upcie_server_`) the helpers for the server's end. The protocol
-defines no domains. Its specification is `docs/src/upcie_ipc.md`. The
+defines no domains. The protocol's specification is `docs/src/upcie_ipc.md`. The
 messages are C structures in `include/upcie/upcie_ipc_msg.h`, as the kernel's
 UAPI headers define vfio and iommufd, and the specification includes them
 from that header. The header asserts every size and offset, and switches over
@@ -342,8 +354,8 @@ with descriptors passed by `SCM_RIGHTS`.
 ### What it takes from vfio-user
 
 vfio-user is the protocol by which QEMU talks to a PCI device emulated in
-another process. `upcie_ipc.h` takes its shape where the two do the same
-work:
+another process. `upcie_ipc.h` takes vfio-user's shape where the two
+protocols do the same work:
 
 * the header: a 16-bit message id that the reply returns, a type that tells
   a command from a reply, a flag for a command that wants no reply, and a
@@ -358,11 +370,11 @@ work:
 * `UPCIE_IPC_OP_DMA_MAP` and `_DMA_UNMAP` for memory a client passes as a
   memfd or a dma-buf, with an unmap that must name one mapping exactly.
 
-Operation numbers are its own. A message's layout follows vfio-user's, but
-neither end speaks vfio-user. vfio-user's interrupt messages and its region
-reads and writes are left out until a server implements them, since
-vfio-user specified messages before implementing them and had to remove
-them. Its JSON capabilities, its DMA reads and writes, and its migration
+The operation numbers are `upcie_ipc.h`'s own. A message's layout follows
+vfio-user's, but neither end speaks vfio-user. vfio-user's interrupt messages
+and its region reads and writes are left out until a server implements them,
+since vfio-user specified messages before implementing them and had to remove
+them. vfio-user's JSON capabilities, DMA reads and writes, and migration
 messages are left out.
 
 ### What it learns from vfio-user
@@ -382,7 +394,7 @@ device id that vfio-user's first draft had in its header was removed because
 a client could name another client's device; here `dev_index` stays, and the
 server base of section 4 checks it against what the connection attached to. Interrupts and
 reset were defined for one client per device; here a server resets a device
-only for its only user.
+only for the device's only user.
 
 ### What it adds
 
@@ -407,20 +419,21 @@ IOMMU's address space and serves several clients, so `upcie_ipc.h` adds:
 
 Under `vfio-pci` the descriptor of a region a client may map is the vfio
 device's own, which also reaches the other regions, the interrupts and reset.
-A server passes it only to a client it trusts with the whole device, such as
+A server passes the vfio device's descriptor only to a client that the server
+trusts with the whole device, such as
 a client of its own uid in the storage arrangement. A descriptor of the
 region alone, a dma-buf of the BAR, cannot be mmapped at fd179f8a05be, as the
 networking arrangement of section 1 describes.
 
 ### Domains
 
-Everything domain-specific travels in `UPCIE_IPC_OP_DOMAIN`. It carries a
-payload of any length up to the negotiated limit, and descriptors. The
+Everything domain-specific travels in `UPCIE_IPC_OP_DOMAIN`. The operation
+carries a payload of any length up to the negotiated limit, and descriptors. The
 server base hands the payload unread to the server's one domain handler. The
 domain defines what is inside: its own operation numbers, its version and
 its structures. A fully mediating server, such as a GPU server, can send
-every operation through it, batches of work included. NVMe sends admin
-commands and queue allocation, and keeps I/O in the client.
+every operation through `UPCIE_IPC_OP_DOMAIN`, batches of work included. NVMe
+sends admin commands and queue allocation, and keeps I/O in the client.
 
 The reply to `UPCIE_IPC_OP_VERSION` names the server's domain and its
 version, for example `nvme 1`. The client checks the string, and
@@ -443,8 +456,8 @@ connect to its HOMI, and a host upgrades the client and the server together.
 A server could also serve a guest of QEMU, as a device emulated over
 vfio-user. That is a separate program: a vfio-user server that presents a
 paravirtual device to the guest and is itself a client of a device server
-over `upcie_ipc.h`. QEMU passes the guest's memory to it as descriptors in
-vfio-user's `DMA_MAP`, which that program can forward in
+over `upcie_ipc.h`. QEMU passes the guest's memory to that program as
+descriptors in vfio-user's `DMA_MAP`, which that program can forward in
 `UPCIE_IPC_OP_DMA_MAP` unchanged, since the two share the layout. For a GPU
 server this would give a guest every card the server drives, through one
 paravirtual device. Whether `IOMMU_IOAS_MAP_FILE` accepts QEMU's guest
@@ -452,17 +465,18 @@ memory was not tried.
 
 ## 4. The server base
 
-`struct upcie_server` in `include/upcie/upcie_server.h` is the server base. It
-is library code; uPCIe ships no server program. Each server keeps its own
+`struct upcie_server` in `include/upcie/upcie_server.h` is the server base. The
+base is library code; uPCIe ships no server program. Each server keeps its own
 `main()`, its threads and its systemd unit, and drives the base from its own
 loop. The base has no thread and no loop. `upcie_server_listen()` opens the
 socket, `upcie_server_pollfds()` gives the descriptors to poll, and
 `upcie_server_step()` accepts a connection, reads and answers one message, or
-sends what waits for a client, without waiting for one: a reply or a notice
-the client's socket cannot take waits in the connection's outbox, the base
-stops reading a client whose outbox holds `outbox_read_max` messages, and it
-ends the connection of one whose outbox would hold more than
-`outbox_max_nbytes`. `upcie_server_notice()` sends a notice from any thread,
+sends what waits for a client. `upcie_server_step()` does not wait for a
+client: a reply or a notice that the client's socket cannot take waits in the
+connection's outbox. The base stops reading a client whose outbox holds
+`outbox_read_max` messages, and the base ends the connection of a client
+whose outbox would hold more than `outbox_max_nbytes`.
+`upcie_server_notice()` sends a notice from any thread,
 and drops it instead when the outbox holds as many messages as the domain
 allows for that notice. `upcie_server_outbox()` and the domain's `drained`
 callback let a domain hold back what it sends until an outbox empties. `upcie_server_adopt()` takes a socket connected by other
@@ -478,8 +492,9 @@ when a client's release fails. `upcie_server_use_aspace()` serves the
 iommufd, memfds into a type1 container through a mapping of the server's.
 The server adds the heap and its description. The base checks the command,
 the overlap and the owner of a mapping, and the mapper in
-`struct upcie_server_aspace_ops` maps and unmaps; a server replaces it where
-it maps more, as GPU dma-bufs through `iommu_map_pa`. Without an IOMMU no
+`struct upcie_server_aspace_ops` maps and unmaps; a server replaces the
+mapper where the server maps more kinds of memory, such as GPU dma-bufs
+through `iommu_map_pa`. Without an IOMMU no
 mapper is set yet, and clients use the heap.
 
 `struct upcie_server_domain` holds the domain's name and its callbacks:
@@ -488,13 +503,15 @@ blob, and `region_info` and `reset`, which take the place of the base's
 where a domain sets them, as one with queues on the device has to before a
 reset. Each connection carries one pointer for the domain's state.
 
-The base answers the other operations itself. It checks `dev_index`, refuses
-region information and reset to a client not attached to the device, and
-refuses reset while another client is attached. It keeps each client's heap
-allocations, mappings and reported mappings, and lists them in the status;
-when a status message cannot hold every mapping it lists part of them and
-sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`, and when it cannot hold every client
-either, it lists part of those and sets `UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT`.
+The base answers the other operations itself. The base checks `dev_index`,
+answers region information and reset with `EPERM` for a client not attached
+to the device, and answers reset with `EBUSY` while another client is
+attached. The base records each client's heap allocations, mappings and
+reported mappings, and lists them in the status. When a status message cannot
+hold every mapping, the base lists part of the mappings and sets
+`UPCIE_IPC_STATUS_FLAG_MAPS_CUT`. When the status message cannot hold every
+client either, the base lists part of the clients and sets
+`UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT`.
 
 `release` runs before the base unmaps the memory of a client that
 disconnected or died and frees its heap allocations, since a queue has to be
@@ -503,25 +520,27 @@ deleted before the memory under it is unmapped.
 mapping and heap allocation is a region with a handle, with or without an
 IOMMU, and a queue names its memory by handle. The domain holds the region
 under a queue with `upcie_server_region_get()` until the queue is deleted, so
-an unmap of it returns `EBUSY`. When a hold outlives `release`, as when a
-delete fails, the base calls the domain's `stop`, which aborts only that client's queues
-where it can, so that the other clients keep the device. Failing that, the
-base clears Bus Master Enable and marks the device failed until a reset.
-Then it frees the client's memory; it keeps the memory only when the device
-cannot be stopped at all. A domain that allocates
+an unmap of that region returns `EBUSY`. When a hold outlives `release`, as
+when a delete fails, the base calls the domain's `stop`, which aborts only
+that client's queues where it can, so that the other clients keep the
+device. Failing that, the base clears Bus Master Enable and marks the device
+failed until a reset.
+The base then frees the client's memory; the base keeps the memory only when
+the device cannot be stopped at all. A domain that allocates
 memory of its own for a client, as a GPU server allocates device memory,
-enters it with `upcie_server_region_enter()`, and the client's requests name
-it like any other region.
+enters that memory with `upcie_server_region_enter()`, and the client's
+requests name that memory like any other region.
 HOMI runs its queue and admin operations, registration and the release of a
 client on the controller's thread (`cplane_serve_admin_main()`), which owns
 the admin queue. So `handle`, `region_info`, `reset` and `release` may return
 `-EINPROGRESS`, and the domain answers later with `upcie_server_send()` or
 `upcie_server_done()` from any thread. The callbacks run under the base's
-lock, which those two take. While an answer is owed,
-`upcie_server_pollfds()` leaves that connection out and the base frees
-nothing of it, as HOMI does today with `conn->owed`; a pipe in the poll set
-wakes the loop when the answer has gone. `upcie_server_term()` waits for
-owed answers, so the domain's thread runs until it returns.
+lock, which `upcie_server_send()` and `upcie_server_done()` take. While an
+answer is owed, `upcie_server_pollfds()` leaves that connection out and the
+base frees nothing of that connection, as HOMI does today with `conn->owed`;
+a pipe in the poll set wakes the loop when the answer has been sent.
+`upcie_server_term()` waits for owed answers, so the domain's thread runs
+until `upcie_server_term()` returns.
 
 `tests/test_upcie_server.c` runs the base against clients in another process
 on a memfd heap with no device, with a domain that defers an answer and a
@@ -549,7 +568,7 @@ than one uid with full access.
 
 The reply to `UPCIE_IPC_OP_STATUS` is a generic record followed by an opaque
 domain blob. Each kind of entry has its length in the record, so a reader of
-one minor version steps over fields a later one appends.
+one minor version steps over fields that a later minor version appends.
 
 The generic record describes what the layer owns. Per device: the BDF, vendor
 and device id, backend, IOMMU group, command register, and the BARs with size
@@ -606,17 +625,18 @@ a sub-range grant, and reset through vfio. Where uPCIe is built without the
 
 `upcie` (proposed) is a command-line tool that inspects and changes what a
 user-space driver depends on: PCIe devices and their drivers, the IOMMU,
-hugepages, the uPCIe kernel modules, and the device servers. Its aims are
+hugepages, the uPCIe kernel modules, and the device servers. `upcie` aims at
 convenience and ease of use: one command shows what is missing and names the
-command that fixes it, and one command moves a device to the driver it
-needs. It is written in C on the uPCIe headers, so it reads and changes the
-system through the same code that the servers use. Today uPCIe installs
+command that fixes it, and one command moves a device to the driver the device
+needs. `upcie` is written in C on the uPCIe headers, so `upcie` reads and
+changes the system through the same code that the servers use. Today uPCIe
+installs
 headers, `upcie.pc`, and its example and test programs; `upcie` is its first
 tool for users.
 
 ### The front-end
 
-`upcie` is built as the `xnvme` front-end on xNVMe `main` is built
+`upcie` is built in the same way as the `xnvme` front-end on xNVMe `main`
 (`tools/xnvme.c`). `upcie` implements its built-in commands itself, and runs
 a program `upcie-<name>` from its exec path as `upcie <name>` when `<name>`
 is not a built-in. The exec path is `<libexecdir>/upcie`, or the
@@ -666,10 +686,11 @@ do, except `upcie conform`, which prints the Test Anything Protocol.
   registry.
 * `upcie driver <driver> <bdf>`: moves a function to `vfio-pci`, to
   `uio_pci_generic`, or back to its kernel driver, with the binding helpers
-  of section 2, and prints the driver each function is on, whether that
-  changed, and why not. It fails for a function held by a process or sharing
-  its IOMMU group with a device on another driver. It checks nothing
-  specific to a domain, so for a mass-storage function it fails and names
+  of section 2, and prints the driver each function is on, whether the driver
+  changed, and, where the driver did not change, the reason. `upcie driver`
+  fails for a function held by a process or sharing its IOMMU group with a
+  device on another driver. `upcie driver` checks nothing specific to a
+  domain, so for a mass-storage function `upcie driver` fails and names
   `xnvme driver`, which checks mounts, device-mapper, md, LVM and swap,
   unless given `--force`.
 * `upcie iommu`: prints the IOMMU mode, and sets it by rewriting the kernel
@@ -681,8 +702,8 @@ do, except `upcie conform`, which prints the Test Anything Protocol.
   record of each. `upcie` sends only `UPCIE_IPC_OP_VERSION` and
   `UPCIE_IPC_OP_STATUS`. A server that closes the connection is
   listed from its registry entry, with its status as not readable. `upcie`
-  prints each server's domain blob as bytes, since it does not know the
-  domain. It pairs dma-buf exports and imports by inode into peer-to-peer
+  prints each server's domain blob as bytes, since `upcie` does not know the
+  domain. `upcie` pairs dma-buf exports and imports by inode into peer-to-peer
   paths.
 * `upcie perf`: times uPCIe's primitives, with no NVMe code: mapping and
   unmapping host memory in an iommufd IOAS for each size and page size (base
@@ -859,8 +880,8 @@ different xNVMe releases work together until then.
    credentials, and admits observers. The client moves to `upcie_ipc.h` and
    reports the mappings it makes with `UPCIE_IPC_OP_MAP_REPORT`. Test: in
    xNVMe's `test_homi.py`, a client holding a queue is listed with its pid,
-   its mappings are gone after it is killed, and a client of the previous
-   release still runs over `nvme_cplane.h`.
+   the client's mappings are gone after the client is killed, and a client of
+   the previous release still runs over `nvme_cplane.h`.
 7. uPCIe: association and the address space as library objects. xNVMe
    replaces `xnvme_be_upcie_resolve_vfio_cdev()` and the device halves of its
    runtime set-up.
@@ -898,9 +919,9 @@ No step above depends on a GPU server adopting the protocol.
    construction: one command per connection waits for a reply, the server
    never waits for a client, and a client handles notices while it waits.
    ThreadSanitizer, in CI's concurrency job, covers the server base's threads.
-   A model, as in SPIN's Promela, earns its upkeep once the protocol has several
-   commands outstanding on a connection, commands from the server that want a
-   reply, or servers that are clients of other servers.
+   A model, as in SPIN's Promela, is worth maintaining once the protocol has
+   more than one command outstanding on a connection, commands from the
+   server that want a reply, or servers that are clients of other servers.
 
 ## 10. What was not verified
 
