@@ -142,34 +142,34 @@ arrive together or not at all.
 
 A client in the server's own process speaks the protocol as any other client
 does, on one end of a socket pair whose other end the server serves. The
-server admits that client by the client's credentials and releases what the
-client holds when the client's connection closes, as for a client in another
-process. A process that has no thread for the server steps the server while
-the process's client waits for a reply.
+server MUST admit that client by the client's credentials and MUST release
+what the client holds when the client's connection closes, as for a client in
+another process. A process that has no thread for the server steps the server
+while the process's client waits for a reply.
 
-A receiver MUST receive with `MSG_CMSG_CLOEXEC`, so that no descriptor
-reaches a child process before the receiver has taken the descriptor. A
-receiver MUST treat as malformed a message whose data or descriptors were cut
-(`MSG_TRUNC`, `MSG_CTRUNC`), which is shorter than the header, whose length
-differs from `nbytes`, which carries a number of descriptors other than
-`nfds`, or which is longer or carries more descriptors than the limits in
-force, as below. The receiver closes every descriptor that arrived with the
-malformed message, and ends the connection. A receive of zero bytes means that
-the peer closed the connection. A command whose operation carries no
-descriptor, and that comes with descriptors within the limits, is not
-malformed: the server closes those descriptors and answers the command as the
-server answers the same command without descriptors.
+A receiver MUST receive with `MSG_CMSG_CLOEXEC`, so that no descriptor reaches
+a child process before the receiver has taken the descriptor. A receiver MUST
+treat as malformed a message whose data or descriptors were cut (`MSG_TRUNC`,
+`MSG_CTRUNC`), which is shorter than the header, whose length differs from
+`nbytes`, which carries a number of descriptors other than `nfds`, or which is
+longer or carries more descriptors than the limits in force, as below. The
+receiver MUST close every descriptor that arrived with the malformed message.
+A server MUST end the connection. A client ends the connection. A receive of
+zero bytes means that the peer closed the connection. A command whose
+operation carries no descriptor, and that comes with descriptors within the
+limits, is not malformed: the server MUST close those descriptors and MUST
+answer the command as the server answers the same command without descriptors.
 
-A server MUST decide whether to admit a connection, by the peer's
-credentials (`SO_PEERCRED`), before the server reads from the connection. A
-server that holds as many connections as the server serves closes a new
-connection without reading from the new connection. The client cannot tell
-that close from the close of a connection the server does not admit. A server
-SHOULD admit, by default, only peers of its own user id. A server that does
-not admit a peer either closes the connection without reading from the
-connection, or reads only the peer's `UPCIE_IPC_OP_VERSION`, answers that
-command with `EACCES` and a reason text, as section 4 describes, does not wait
-for the peer's socket to take the reply, and closes the connection.
+A server MUST decide whether to admit a connection, by the peer's credentials
+(`SO_PEERCRED`), before the server reads from the connection. A server that
+holds as many connections as the server serves MUST close a new connection
+without reading from the new connection. The client cannot tell that close
+from the close of a connection the server does not admit. A server SHOULD
+admit, by default, only peers of its own user id. A server that does not admit
+a peer MUST either close the connection without reading from the connection,
+or read only the peer's `UPCIE_IPC_OP_VERSION`, answer that command with
+`EACCES` and a reason text, as section 4 describes, not wait for the peer's
+socket to take the reply, and close the connection.
 
 A client MUST check the server's credentials before the client sends
 `UPCIE_IPC_OP_VERSION`, and MUST NOT send `UPCIE_IPC_OP_VERSION` to a server
@@ -215,19 +215,20 @@ zero.
 A client MUST choose `msg_id` for each command, and the server MUST return
 that `msg_id` in the reply, with the command's `op` and `dev_index`. A reply
 MUST have `UPCIE_IPC_HDR_TYPE_REPLY`, and the reply's `error` MUST be zero
-unless the reply has `UPCIE_IPC_HDR_FLAG_ERROR`. A client fails the request
-with `EPROTO` when the reply's `msg_id` or `op` differs from the command's, or
-when the reply's `error` and `UPCIE_IPC_HDR_FLAG_ERROR` disagree.
+unless the reply has `UPCIE_IPC_HDR_FLAG_ERROR`. A client MUST fail the
+request with `EPROTO` when the reply's `msg_id` or `op` differs from the
+command's, or when the reply's `error` and `UPCIE_IPC_HDR_FLAG_ERROR`
+disagree.
 
-A receiver treats as malformed a message of a type other than
+A receiver MUST treat as malformed a message of a type other than
 `UPCIE_IPC_HDR_TYPE_COMMAND` and `UPCIE_IPC_HDR_TYPE_REPLY`, a command with
 `UPCIE_IPC_HDR_FLAG_ERROR`, and a reply with `UPCIE_IPC_HDR_FLAG_NO_REPLY`. A
 server MUST answer a malformed message with `EPROTO` and close the connection,
 as section 5 says for a message that is not a command. A client that receives
-a malformed message fails the request the client waits for with `EPROTO`.
+a malformed message MUST fail the request the client waits for with `EPROTO`.
 
-The successful reply to `UPCIE_IPC_OP_DEVICE_RESET`,
-`UPCIE_IPC_OP_DETACH`, `UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_HEAP_FREE` and
+The successful reply to `UPCIE_IPC_OP_DEVICE_RESET`, `UPCIE_IPC_OP_DETACH`,
+`UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_HEAP_FREE` and
 `UPCIE_IPC_OP_CHANNEL_DESTROY` is the header alone. The successful reply to
 `UPCIE_IPC_OP_STATUS` and `UPCIE_IPC_OP_DOMAIN` is as long as its content. The
 successful reply to `UPCIE_IPC_OP_DEVICE_GET_INFO` and
@@ -235,22 +236,22 @@ successful reply to `UPCIE_IPC_OP_DEVICE_GET_INFO` and
 information after the structure, up to `argsz`. The successful reply to
 `UPCIE_IPC_OP_CHANNEL_CREATE` is the operation's structure and MAY carry a
 payload of the domain's after the structure. The successful reply to every
-other operation is exactly the operation's structure. A client fails the
+other operation is exactly the operation's structure. A client MUST fail the
 request with `EPROTO` when a successful reply is shorter than this paragraph
 gives for the reply's operation, or longer than the room the client made for
 the reply.
 
-A server answers a failed command with `UPCIE_IPC_HDR_FLAG_ERROR` and a
+A server MUST answer a failed command with `UPCIE_IPC_HDR_FLAG_ERROR` and a
 positive errno in `error`. A failed command's reply MUST NOT carry a payload,
 unless the section on the command's operation says that the failed reply
 carries one; `UPCIE_IPC_OP_VERSION` is the only operation whose failed reply
 carries a payload. After that payload, a failed reply MAY carry a
 NUL-terminated reason text for a person to read, of at most
 `UPCIE_IPC_ERROR_TEXT_NBYTES` bytes, the NUL included. A client MUST NOT act
-on the text, takes the errno as the outcome, and MUST accept a failed reply up
-to `UPCIE_IPC_ERROR_TEXT_NBYTES` bytes longer than the reply the client
-expects. A client that receives a text without a NUL, or a text longer than
-`UPCIE_IPC_ERROR_TEXT_NBYTES` bytes, cuts the text to
+on the text, MUST take the errno as the outcome, and MUST accept a failed
+reply up to `UPCIE_IPC_ERROR_TEXT_NBYTES` bytes longer than the reply the
+client expects. A client that receives a text without a NUL, or a text longer
+than `UPCIE_IPC_ERROR_TEXT_NBYTES` bytes, MUST cut the text to
 `UPCIE_IPC_ERROR_TEXT_NBYTES` bytes, the NUL included, and the errno stands.
 
 A server MUST answer a connection's commands in the order the server received
@@ -309,24 +310,24 @@ except `UPCIE_IPC_OP_DEVICE_RESET` of a device marked
 says. The client stays attached until `UPCIE_IPC_OP_DETACH` for the
 device succeeds, or the connection closes.
 
-When the connection closes, the server releases what the client held, as
+When the connection closes, the server MUST release what the client held, as
 section 10 describes.
 
 ### Devices that come and go
 
 A server MAY add a device, and MAY remove one, at any time, for example when a
-device is plugged in or unplugged. The server adds a device at the lowest free
-index and sends every connected client an `UPCIE_IPC_OP_DEVICE_EVENT` notice
-with `UPCIE_IPC_DEVICE_EVENT_ADDED`, as section 7 says.
+device is plugged in or unplugged. The server MUST add a device at the lowest
+free index and MUST send every connected client an `UPCIE_IPC_OP_DEVICE_EVENT`
+notice with `UPCIE_IPC_DEVICE_EVENT_ADDED`, as section 7 says.
 
-Before the server removes a device that is still present, the server stops the
-device's DMA. The server's domain fails what the device held of each client,
-and lets go of the regions that the failed requests held, as section 11 says.
-The server then marks the device `UPCIE_IPC_DEV_FLAG_REMOVED` in the status,
-and sends every connected client an `UPCIE_IPC_OP_DEVICE_EVENT` notice with
-`UPCIE_IPC_DEVICE_EVENT_REMOVED`. From then on the server answers every
-operation that names the device with `ENODEV`, except `UPCIE_IPC_OP_DETACH`
-and `UPCIE_IPC_OP_CHANNEL_DESTROY`.
+Before the server removes a device that is still present, the server MUST stop
+the device's DMA. The server's domain fails what the device held of each
+client, and lets go of the regions that the failed requests held, as section
+11 says. The server MUST then mark the device `UPCIE_IPC_DEV_FLAG_REMOVED` in
+the status, and MUST send every connected client an
+`UPCIE_IPC_OP_DEVICE_EVENT` notice with `UPCIE_IPC_DEVICE_EVENT_REMOVED`. From
+then on the server MUST answer every operation that names the device with
+`ENODEV`, except `UPCIE_IPC_OP_DETACH` and `UPCIE_IPC_OP_CHANNEL_DESTROY`.
 
 A removed device's index is free once no client is attached to the removed
 device and no client holds a mapping made with a command that named the
@@ -337,14 +338,14 @@ detaches from the device, or closes the connection.
 
 ### Devices that fail
 
-A server marks a device `UPCIE_IPC_DEV_FLAG_FAILED` when the device reports
-an error, such as an error that AER reports, when the server finds the device
-broken, or when the server stops the device's DMA in a release, as section 10
-says. The server then answers the operations that section 10 lists for the
-device with `EIO` until a reset succeeds, or until the server sets the device
-up again and clears the flag. When the server marks a device that was not
-marked `UPCIE_IPC_DEV_FLAG_FAILED` before, the server sends every connected
-client an `UPCIE_IPC_OP_DEVICE_EVENT` notice with
+A server MUST mark a device `UPCIE_IPC_DEV_FLAG_FAILED` when the device
+reports an error, such as an error that AER reports, when the server finds the
+device broken, or when the server stops the device's DMA in a release, as
+section 10 says. The server MUST then answer the operations that section 10
+lists for the device with `EIO` until a reset succeeds, or until the server
+sets the device up again and clears the flag. When the server marks a device
+that was not marked `UPCIE_IPC_DEV_FLAG_FAILED` before, the server MUST send
+every connected client an `UPCIE_IPC_OP_DEVICE_EVENT` notice with
 `UPCIE_IPC_DEVICE_EVENT_FAILED`. A client MAY then reset the device, as the
 section on `UPCIE_IPC_OP_DEVICE_RESET` says.
 
@@ -356,11 +357,11 @@ section on `UPCIE_IPC_OP_DEVICE_RESET` says.
 :end-at: "};"
 ```
 
-An observer MAY send `UPCIE_IPC_OP_DEVICE_GET_INFO` and
-`UPCIE_IPC_OP_STATUS`, and the `UPCIE_IPC_OP_DOMAIN` commands that the
-server's domain defines as open to an observer, such as a subscription to the
-domain's notices, and MUST NOT send any other operation. A server answers
-`UPCIE_IPC_OP_STATUS` with `EPERM` to an observer that the server would give
+An observer MAY send `UPCIE_IPC_OP_DEVICE_GET_INFO` and `UPCIE_IPC_OP_STATUS`,
+and the `UPCIE_IPC_OP_DOMAIN` commands that the server's domain defines as
+open to an observer, such as a subscription to the domain's notices, and MUST
+NOT send any other operation. A server MUST answer `UPCIE_IPC_OP_STATUS` with
+`EPERM` to an observer that the server would give
 `UPCIE_IPC_ARRANGEMENT_MEDIATED`, as the section on `UPCIE_IPC_OP_STATUS`
 says. `upcie_ipc_op_observable()` returns 1 for
 `UPCIE_IPC_OP_DEVICE_GET_INFO`, `UPCIE_IPC_OP_STATUS` and
@@ -379,12 +380,14 @@ operation, given below. `upcie_ipc_op_cmd_nbytes()` returns that length.
 
 ### Statuses
 
-A server answers a failed command with an errno in `error`, as section 4 says.
+A server MUST answer a failed command with an errno in `error`, as section 4
+says. A server MUST answer with the statuses in the table below, and with the
+statuses that the section on each operation lists, under the conditions given.
 The statuses in this table apply to every operation, and the section on each
 operation lists only the statuses specific to that operation. NVMe separates
 its generic command statuses from the statuses of each command in the same
 way. The "Closes" column says whether the server closes the connection after
-the reply; after a status that is not in this table the server does not close
+the reply; after a status that is not in this table the server MUST NOT close
 the connection, unless the section on the operation says that the server does.
 
 | errno | Closes | When |
@@ -398,9 +401,9 @@ the connection, unless the section on the operation says that the server does.
 | `EMSGSIZE` | no | the reply would be longer, or carry more descriptors, than agreed |
 
 A server that knows an operation and does not serve the operation, such as
-`UPCIE_IPC_OP_DMA_MAP` in a server that maps no passed memory, answers the
+`UPCIE_IPC_OP_DMA_MAP` in a server that maps no passed memory, MUST answer the
 operation with the status that the section on the operation lists for that
-case, in a failed reply, and does not close the connection. `ENOSYS` in this
+case, in a failed reply, and MUST NOT close the connection. `ENOSYS` in this
 table is for an operation the server does not know.
 
 Where more than one status applies, a server SHOULD answer the first
@@ -425,8 +428,8 @@ The server MUST answer with the same major version, a minor version no higher
 than the proposed one, the proposed minor version itself while the major
 version is 0, the server's own limits, the page sizes of the server's IOMMU in
 `pgsizes`, and the name and version of the server's domain in `domain_name`,
-NUL-terminated. Both ends then use the smaller of each limit. A client MUST
-fail with `EPROTO`, and close the connection, on a reply whose limits are
+NUL-terminated. Both ends MUST then use the smaller of each limit. A client
+MUST fail with `EPROTO`, and close the connection, on a reply whose limits are
 below `UPCIE_IPC_MSG_NBYTES_BASE` or `UPCIE_IPC_FDS_BASE`. The reply to a
 failed `VERSION` is the only failed reply that carries a payload: the whole
 `struct upcie_ipc_version`, with the server's major and minor version and
@@ -473,9 +476,9 @@ Statuses specific to this operation:
 The payload has the layout of `struct vfio_device_info` of `<linux/vfio.h>`,
 and capabilities follow that structure, at `info.cap_offset` from the start of
 `info`, sized by `argsz` as for `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`. The
-operation is about the device that `dev_index` names, and the server answers
-the operation whether the client is attached to the device or not. Neither the
-command nor the reply carries a descriptor.
+operation is about the device that `dev_index` names, and the server MUST
+answer the operation whether the client is attached to the device or not.
+Neither the command nor the reply carries a descriptor.
 
 Statuses specific to this operation:
 
@@ -521,10 +524,10 @@ version and whose payload after the header the domain defines.
 
 The payload has the layout of `struct vfio_region_info`, and capabilities MAY
 follow that structure, at `info.cap_offset` from the start of `info`. The
-client sets `info.argsz` to the room the client has. When the information does
-not fit, the server MUST answer with the `argsz` that the information needs
-and no capabilities, and the client MAY ask again. Both ends MUST size the
-payload by `argsz`, not by the size of the structure. The client MUST be
+client MUST set `info.argsz` to the room the client has. When the information
+does not fit, the server MUST answer with the `argsz` that the information
+needs and no capabilities, and the client MAY ask again. Both ends MUST size
+the payload by `argsz`, not by the size of the structure. The client MUST be
 attached to the device that `dev_index` names.
 
 When `info.flags` has `VFIO_REGION_INFO_FLAG_MMAP`, the reply carries one
@@ -555,14 +558,14 @@ Statuses specific to this operation:
 
 ### UPCIE_IPC_OP_DEVICE_RESET
 
-The command and the reply are the header alone. The client MUST be attached
-to the device that `dev_index` names, unless the device is marked
+The command and the reply are the header alone. The client MUST be attached to
+the device that `dev_index` names, unless the device is marked
 `UPCIE_IPC_DEV_FLAG_FAILED`, since no client can attach to a device marked so;
 a client in `UPCIE_IPC_ARRANGEMENT_MEDIATED` MUST NOT reset a device, whether
 the device is marked `UPCIE_IPC_DEV_FLAG_FAILED` or not. A server MUST NOT
 reset a device that another client is attached to, unless the device is marked
 `UPCIE_IPC_DEV_FLAG_FAILED` and so serves no client. A reset that succeeds
-clears `UPCIE_IPC_DEV_FLAG_FAILED`.
+MUST clear `UPCIE_IPC_DEV_FLAG_FAILED`.
 
 Statuses specific to this operation:
 
@@ -576,14 +579,14 @@ The command carries one descriptor: a memfd, or a dma-buf with
 `UPCIE_IPC_DMA_MAP_FLAG_DMABUF`. Under `UPCIE_IPC_IOVA_POLICY_VA` the client
 gives the IOVA in `address`, unless the client sets
 `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA`. Under the other policies, and when the
-client sets `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA`, the server chooses the IOVA,
-does not read `address`, and returns the IOVA in `address`. A client SHOULD
-set `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA` for a dma-buf. A dma-buf has no address
-in the client, and the server can map a dma-buf for more than one device or
-client. `dev_index` names the device for which the client maps the memory, and
-the client MUST be attached to that device. The mapping is in the address
-space of that attachment, and belongs to the client. The reply
-carries no descriptor.
+client sets `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA`, the server MUST choose the
+IOVA, MUST ignore `address`, and MUST return the IOVA in `address`. A client
+SHOULD set `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA` for a dma-buf. A dma-buf has no
+address in the client, and the server can map a dma-buf for more than one
+device or client. `dev_index` names the device for which the client maps the
+memory, and the client MUST be attached to that device. The mapping is in the
+address space of that attachment, and belongs to the client. The reply carries
+no descriptor.
 
 A server MUST fail a `UPCIE_IPC_OP_DMA_MAP` whose IOVA the client chose, when
 that IOVA overlaps a mapping or the heap in the same address space, or is an
@@ -597,7 +600,7 @@ mapping's region handle, as section 11 describes. To a client in
 `UPCIE_IPC_DMA_MAP_NO_DESC`, and `address` as zero unless the mapping is in an
 address space of `UPCIE_IPC_ASPACE_KIND_DEVICE`, since without an IOMMU both
 fields would give the client physical addresses. In an address space of
-`UPCIE_IPC_ASPACE_KIND_DEVICE` the server answers the mapping's address in
+`UPCIE_IPC_ASPACE_KIND_DEVICE` the server MUST answer the mapping's address in
 that address space, as section 11 describes.
 
 The device MUST NOT reach memory in a way the client cannot. For a descriptor
@@ -608,11 +611,12 @@ open for writing only. In the second case the flags hold
 writing or the memory is sealed with `F_SEAL_WRITE` or `F_SEAL_FUTURE_WRITE`.
 A dma-buf's exporter decides how a device can reach the dma-buf. A server MUST
 NOT treat a descriptor as a dma-buf because the client sets
-`UPCIE_IPC_DMA_MAP_FLAG_DMABUF`. The server applies the two checks above to
+`UPCIE_IPC_DMA_MAP_FLAG_DMABUF`. The server MUST apply the two checks above to
 every descriptor on which `F_GET_SEALS` succeeds, whether the client sets the
-flag or not. For a descriptor on which `F_GET_SEALS` fails, the server answers
-`EACCES` without the flag, and with the flag maps the descriptor only through
-a kernel interface that fails for a descriptor that is not a dma-buf.
+flag or not. For a descriptor on which `F_GET_SEALS` fails, the server MUST
+answer `EACCES` without the flag, and with the flag MUST map the descriptor
+only through a kernel interface that fails for a descriptor that is not a
+dma-buf.
 
 A client's descriptor can be a file of a file system that the client serves,
 for example through FUSE, and the client can then delay any call that reaches
@@ -628,17 +632,17 @@ socket releases the descriptors of messages the server has not received, so a
 server SHOULD close the socket of every connection on such a thread too,
 including the socket of a connection that the server does not admit. A close
 of a FUSE file can wait without bound, and delays every close queued behind
-it. A server therefore closes the descriptors of each user separately from the
-descriptors of other users, so that a close that waits delays only closes of
-the same user. The server bounds the number of descriptors of each user that
-wait to be closed, and reads no more from a connection of a user whose
-descriptors are at that bound. A server SHOULD turn off `SO_LINGER` on a
-socket that a client sent before the server closes that socket. A user at the
-bound can still open and drop connections, each a socket to close, so a server
-MUST NOT queue the close of a descriptor of a user at the bound. The server
-keeps such descriptors open until the user is below the bound, and accepts no
-connection while the descriptors that the server keeps open in this way could
-exceed a limit of the server's own.
+it. A server therefore SHOULD close the descriptors of each user separately
+from the descriptors of other users, so that a close that waits delays only
+closes of the same user. The server SHOULD bound the number of descriptors of
+each user that wait to be closed, and MUST read no more from a connection of a
+user whose descriptors are at that bound. A server SHOULD turn off `SO_LINGER`
+on a socket that a client sent before the server closes that socket. A user at
+the bound can still open and drop connections, each a socket to close, so a
+server MUST NOT queue the close of a descriptor of a user at the bound. The
+server MUST keep such descriptors open until the user is below the bound, and
+MUST accept no connection while the descriptors that the server keeps open in
+this way could exceed a limit of the server's own.
 
 `fcntl()` with `F_GETFL` or `F_GET_SEALS` reaches no file system, and
 `F_GET_SEALS` succeeds on shmem and hugetlbfs memory only. This version of the
@@ -702,9 +706,9 @@ Statuses specific to this operation:
 * `EBUSY`: a request of one of the client's channels, or the server's domain,
   holds the mapping's region, as section 11 describes.
 
-A server that fails to remove the mapping from the address space answers with
-the errno of that failure, and the mapping and the mapping's region stay as
-they were.
+A server that fails to remove the mapping from the address space MUST answer
+with the errno of that failure, and MUST leave the mapping and the mapping's
+region as they were.
 
 ### UPCIE_IPC_OP_ATTACH
 
@@ -713,7 +717,7 @@ and answers with the address space of the client's attachment to that device,
 and with the heap when that address space holds the heap. The command carries
 no descriptor. The reply carries up to two descriptors, in this order: the
 heap, when `heap_nbytes` is not zero, and the iommufd or type1 container of
-address space 0, when `aspace_fd` is 1. A server passes no descriptor of
+address space 0, when `aspace_fd` is 1. A server MUST NOT pass a descriptor of
 another address space, so `aspace_fd` is 1 only for an attachment in address
 space 0. A server SHOULD pass the address space's descriptor only to a client
 that the server trusts to map memory into that address space. In the command,
@@ -746,9 +750,9 @@ The seals fix the heap's size and do not fix the heap's pages: a client can
 still punch a hole in the heap with `fallocate()`, since no seal both forbids
 a hole and allows the clients' writable mappings, and a later access to the
 hole by any process can then fault. The clients that a server passes the heap
-to are therefore one trust domain over the heap, as their devices already
-reach all of the heap, and section 13 says what a server requires of these
-clients.
+to are therefore one trust domain over the heap, because the devices of those
+clients already reach all of the heap, and section 13 says what a server
+requires of these clients.
 
 The heap's description is at `heap_desc_offset` in the heap. The description's
 layout is that of `struct hostmem_shared_desc` in uPCIe, and this version of
@@ -769,12 +773,12 @@ Statuses specific to this operation:
   client pins, or the server cannot confine the client to the client's own
   memory.
 
-The server answers an `UPCIE_IPC_OP_ATTACH` of a device the client is attached
-to as the server answered the first one, and changes nothing. The server's
-domain MAY fail the first attachment to a device with an errno of the domain's
-own, such as `EBUSY` when the device takes one client at a time, or `EDQUOT`
-when the client's user holds as much as the domain allows one user. A failed
-`UPCIE_IPC_OP_ATTACH` changes nothing of the client's.
+The server MUST answer an `UPCIE_IPC_OP_ATTACH` of a device the client is
+attached to as the server answered the first one, and MUST change nothing. The
+server's domain MAY fail the first attachment to a device with an errno of the
+domain's own, such as `EBUSY` when the device takes one client at a time, or
+`EDQUOT` when the client's user holds as much as the domain allows one user. A
+failed `UPCIE_IPC_OP_ATTACH` MUST change nothing of the client's.
 
 Under `UPCIE_IPC_IOVA_POLICY_VA` the heap's IOVA is the address of the heap in
 the server, and a description by base address names that address. A client
@@ -814,12 +818,12 @@ The client ends the client's attachment to the device that `dev_index` names.
 The command and the reply are the header alone. The client MUST have destroyed
 the client's channels on the device first. The client's mappings and heap
 allocations stay, since mappings and heap allocations belong to the address
-space and the connection. The server releases them when the connection closes,
-or at `UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_MAP_REPORT` and
+space and the connection. The server MUST release them when the connection
+closes, or at `UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_MAP_REPORT` and
 `UPCIE_IPC_OP_HEAP_FREE`. A later `UPCIE_IPC_OP_ATTACH` of the device is a
 first attachment again. A client MAY detach from a device marked
-`UPCIE_IPC_DEV_FLAG_REMOVED`, and the detach frees the device's index once
-no other client is attached.
+`UPCIE_IPC_DEV_FLAG_REMOVED`, and the detach frees the device's index once no
+other client is attached.
 
 A server MAY give an attachment an address space that ends with the
 attachment, such as a GPU context made at `UPCIE_IPC_OP_ATTACH` in an address
@@ -839,7 +843,7 @@ Statuses specific to this operation:
   something of the client's for the device, such as a queue that the domain
   made for the client.
 
-A failed `UPCIE_IPC_OP_DETACH` changes nothing of the client's.
+A failed `UPCIE_IPC_OP_DETACH` MUST change nothing of the client's.
 
 ### UPCIE_IPC_OP_HEAP_ALLOC
 
@@ -847,9 +851,8 @@ An allocation belongs to the client that made it. The reply gives the
 allocation's offset in the heap and the allocation's region handle, as section
 11 describes. The server MAY allocate more than `nbytes`, in a granule or
 alignment of the server's own, and the status gives the length the server
-allocated. The server does not read `dev_index`, since every
-device shares the heap. Neither the command nor the reply
-carries a descriptor.
+allocated. The server MUST ignore `dev_index`, since every device shares the
+heap. Neither the command nor the reply carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -888,43 +891,43 @@ Statuses specific to this operation:
 A server is not told of a mapping that a client makes through a passed address
 space, so the client reports the mapping. A client that maps memory through a
 passed address space MUST report the mapping, since the server places other
-mappings outside only the ranges the server knows of. The server lists a
-reported mapping as the client's and answers with the mapping's region handle.
-Requests and the domain name that handle as they name the handle of a
+mappings outside only the ranges the server knows of. The server MUST list a
+reported mapping as the client's and MUST answer with the mapping's region
+handle. Requests and the domain name that handle as they name the handle of a
 `UPCIE_IPC_OP_DMA_MAP` mapping, for example for a queue that the domain places
 in the memory. A client MUST NOT unmap a mapping that the client reported; the
-client reports the removal instead, and the server unmaps the mapping and
-stops listing it. When the client's connection closes, the server unmaps the
-mappings that the client reported and did not remove, since the client can no
-longer unmap them. A server MUST fail a report that overlaps a mapping or the
-server's heap in the same address space, and MUST NOT unmap a reported
-mapping, at a removal or at the client's release, when the reported mapping's
-range overlaps a mapping made after the report, so that the unmap removes no
-part of another mapping the server knows of. `dev_index` names a device whose
-attachment is in the address space whose descriptor the server passed. A
-`removed` other than zero reports a removal. A removal names the mapping by
-the `kind`, `iova` and `nbytes` of the report. Neither the command nor the
-reply carries a descriptor.
+client MUST report the removal instead, and the server MUST unmap the mapping
+and stop listing it. When the client's connection closes, the server MUST
+unmap the mappings that the client reported and did not remove, since the
+client can no longer unmap them. A server MUST fail a report that overlaps a
+mapping or the server's heap in the same address space, and MUST NOT unmap a
+reported mapping, at a removal or at the client's release, when the reported
+mapping's range overlaps a mapping made after the report, so that the unmap
+removes no part of another mapping the server knows of. `dev_index` names a
+device whose attachment is in the address space whose descriptor the server
+passed. A `removed` other than zero reports a removal. A removal names the
+mapping by the `kind`, `iova` and `nbytes` of the report. Neither the command
+nor the reply carries a descriptor.
 
 In an address space of `UPCIE_IPC_ASPACE_KIND_NONE` a client reports memory of
 the client's own by the memory's physical addresses: `npages` addresses follow
 the structure, each the start of `page_nbytes` of physical memory, in the
-order of the range, and the server does not read `iova`. The client keeps the
+order of the range, and the server MUST ignore `iova`. The client keeps the
 memory pinned, as hugetlb memory is, for as long as the report stands, and
-reads the addresses as `/proc/self/pagemap` gives them. The server lists the
-mapping at the first address and does not unmap anything at a removal or at
-the client's release, since nothing was mapped. The server trusts the
+reads the addresses as `/proc/self/pagemap` gives them. The server MUST list
+the mapping at the first address and MUST NOT unmap anything at a removal or
+at the client's release, since nothing was mapped. The server trusts the
 addresses only as far as the server trusts the client: without an IOMMU a
 delegated client reaches any memory through the device, whatever addresses the
 client reports. A removal names the mapping by `kind`, the first address as
 `iova`, and `nbytes`.
 
 A request or the domain holds a reported mapping's region as it holds the
-region of a `UPCIE_IPC_OP_DMA_MAP` mapping, and the server answers a removal
-of the reported mapping with `EBUSY` until the request or the domain lets go
-of the region. A delegated client could still unmap the range through the
-passed descriptor; the hold only stops a client that follows the protocol from
-unmapping memory that the client's own queues are in.
+region of a `UPCIE_IPC_OP_DMA_MAP` mapping, and the server MUST answer a
+removal of the reported mapping with `EBUSY` until the request or the domain
+lets go of the region. A delegated client could still unmap the range through
+the passed descriptor; the hold only stops a client that follows the protocol
+from unmapping memory that the client's own queues are in.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -959,8 +962,8 @@ Statuses specific to this operation:
   the report.
 * `ENOSPC`: the client holds as many mappings as the server gives one client.
 
-A server that fails to unmap a removed mapping answers with the errno of that
-failure and keeps listing the mapping.
+A server that fails to unmap a removed mapping MUST answer with the errno of
+that failure and MUST keep listing the mapping.
 
 ### UPCIE_IPC_OP_STATUS
 
@@ -979,13 +982,13 @@ Statuses specific to this operation:
 
 A server MAY withhold from the asker what the status says about another
 client: the other client's `pid`, `uid` and `comm`, and the `iova`, `st_dev`
-and `st_ino` of the other client's mappings. The server then gives zero for
-each withheld field, `UPCIE_IPC_STATUS_UID_REDACTED` for the `uid`, and sets
-`UPCIE_IPC_CLIENT_FLAG_REDACTED` in the other client's `flags`. What a server
-withholds depends on who asks, by the asker's credentials and admission, and
-not on whether the asker has attached. A server SHOULD withhold another user's
-clients from an asker that is neither root nor a peer that the server admitted
-as an observer.
+and `st_ino` of the other client's mappings. The server MUST then give zero
+for each withheld field, `UPCIE_IPC_STATUS_UID_REDACTED` for the `uid`, and
+MUST set `UPCIE_IPC_CLIENT_FLAG_REDACTED` in the other client's `flags`. What
+a server withholds depends on who asks, by the asker's credentials and
+admission, and not on whether the asker has attached. A server SHOULD withhold
+another user's clients from an asker that is neither root nor a peer that the
+server admitted as an observer.
 
 ### UPCIE_IPC_OP_DOMAIN
 
@@ -995,12 +998,12 @@ structures. The protocol does not read the payload. A domain defines its own
 errnos. A domain with more to return than the agreed limit returns the data in
 parts, over more than one command.
 
-The header's `dev_index` is the domain's to use. A domain command that acts
-on a device MUST name the device in `dev_index`, and the server MUST answer
-the command as the statuses of section 5 say for a device: `ENODEV` for a
-device the server does not have, `EPERM` for a device the client is not
-attached to, and `EIO` for a device marked `UPCIE_IPC_DEV_FLAG_FAILED`. A
-domain command that acts on no device ignores `dev_index`.
+The header's `dev_index` is the domain's to use. A domain command that acts on
+a device MUST name the device in `dev_index`, and the server MUST answer the
+command as the statuses of section 6 say for a device: `ENODEV` for a device
+the server does not have, `EPERM` for a device the client is not attached to,
+and `EIO` for a device marked `UPCIE_IPC_DEV_FLAG_FAILED`. A domain command
+that acts on no device ignores `dev_index`.
 
 Statuses specific to this operation:
 
@@ -1010,11 +1013,11 @@ Statuses specific to this operation:
 
 The client MUST be attached to the device that `dev_index` names, in either
 arrangement. The command proposes the number of slots of each ring, each a
-power of two, or zero for the server's choice. The server answers with the
+power of two, or zero for the server's choice. The server MUST answer with the
 number of slots each ring has, which is a power of two and at most the number
-proposed. The server also answers with the length of each ring's slots, which
-the domain sets, and, in `sq_entry_slots_max`, with the largest number of
-slots a request MAY take, from 1 to the number of slots of the submission
+proposed. The server MUST also answer with the length of each ring's slots,
+which the domain sets, and, in `sq_entry_slots_max`, with the largest number
+of slots a request MAY take, from 1 to the number of slots of the submission
 ring. The reply carries two descriptors. The first is a memfd that holds the
 channel's memory, zeroed; the client maps the memfd shared, for reading and
 writing. The second is the client's end of the channel's wake socket, as
@@ -1024,8 +1027,8 @@ The command MAY carry a payload of the domain's after the structure, such as a
 statement of what the channel is for, and the reply MAY carry a payload of the
 domain's, such as the domain's name for the channel's queue; the domain
 defines the layout of both payloads, as for `UPCIE_IPC_OP_DOMAIN`. A server
-whose domain takes no payload answers a command that carries a payload with
-`EINVAL`. A client MUST accept a reply longer than the structure.
+whose domain takes no payload MUST answer a command that carries a payload
+with `EINVAL`. A client MUST accept a reply longer than the structure.
 
 The reply's `flags` holds the properties that the server guarantees for the
 channel. A client MUST send `flags` as zero in the command, and a server MUST
@@ -1084,22 +1087,23 @@ from serving the other users.
 ### UPCIE_IPC_OP_CHANNEL_DESTROY
 
 The command has the layout of `struct upcie_ipc_channel_info` and names the
-channel by `channel_id`; the server ignores `dev_index`. The server stops
-taking requests from the channel. For each request it took from the channel
-and has not completed, the server either waits until the device has completed
-the request or aborts the request, as section 11 describes. The server places
-the completions of these requests, and answers. Requests still in the
-submission ring get no completion. The server then no longer accesses the
-channel's memory, and MAY give the channel's `channel_id` to a later channel
-of the client. Neither the command nor the reply carries a descriptor.
+channel by `channel_id`; the server MUST ignore `dev_index`. The server MUST
+stop taking requests from the channel. For each request it took from the
+channel and has not completed, the server MUST either wait until the device
+has completed the request or abort the request, as section 11 describes. The
+server MUST place the completions of these requests, and then answer. Requests
+still in the submission ring get no completion. The server then MUST NOT
+access the channel's memory, and MAY give the channel's `channel_id` to a
+later channel of the client. Neither the command nor the reply carries a
+descriptor.
 
-A server that aborts no request answers only when the device has completed
+A server that aborts no request MUST answer only when the device has completed
 every request. A device that completes no request delays that answer without
 bound. The channel's memory stays the client's after the reply, so a client
 MAY take the completions from the completion ring after the reply.
 
-A `CHANNEL_DESTROY` that fails with a status other than `ENOENT` leaves the
-channel in place: the server MAY still take requests from the channel and
+A `CHANNEL_DESTROY` that fails with a status other than `ENOENT` MUST leave
+the channel in place: the server MAY still take requests from the channel and
 complete them, and the client sends `UPCIE_IPC_OP_CHANNEL_DESTROY` again, or
 the server frees the channel when the client's connection closes.
 
@@ -1180,15 +1184,16 @@ a client that posts a command of an operation other than
 as an observer.
 
 A server MUST deliver its replies and notices to a client in the order the
-server sends them, and MUST NOT drop a reply. The server holds the messages
-that the client's socket cannot take yet. A server MAY drop a notice that the
-server's domain defines as one a server MAY drop, MAY stop reading from a
-client while messages wait for that client, and MAY end the connection of a
-client for which more messages wait than the server holds. A client that waits
-to send a command MUST read the messages that arrive while the client waits.
-The end of the connection arrives after the notices that the server sent
-before it, so a client that checks between commands whether the connection is
-still open first takes the notices that wait.
+server sends them, and MUST NOT drop a reply. The server MUST hold the
+messages that the client's socket cannot take yet. A server MAY drop a notice
+that the server's domain defines as one a server MAY drop, MAY stop reading
+from a client while messages wait for that client, and MAY end the connection
+of a client whose waiting messages exceed what the server holds for one
+connection. A client that waits to send a command MUST read the messages that
+arrive while the client waits. The end of the connection arrives after the
+notices that the server sent before it, so a client that checks between
+commands whether the connection is still open first takes the notices that
+wait.
 
 These rules leave no state in which the client and the server wait for each
 other.
@@ -1215,27 +1220,26 @@ of section 6 needs no more than the base limits.
 ## 9. Status
 
 The reply to `UPCIE_IPC_OP_STATUS` starts with `struct upcie_ipc_status`,
-below. The entries follow at `hdr_nbytes`: `ndevs` devices, `naspaces`
-address spaces, `nmaps` mappings and `nclients` clients, in that order, each
-of the length the structure gives. A later version appends fields to an entry
-and to the structure, so a reader MUST step by the lengths given and not by
-the sizes the reader was built with. Each length MUST be at least the size
-that the length's structure had in version 0.1, which
-`UPCIE_IPC_STATUS_*_NBYTES_MIN` gives, and a reader MUST reject a status with
-a shorter length. A reader of an entry shorter than its structure MUST take
-the fields the entry does not give as zero, and a version that appends a field
-MUST give zero the meaning "not given". The domain's blob follows the entries,
-at the offset `nbytes` from the start of `struct upcie_ipc_status`, and is
-`domain_nbytes` long. A reader MUST reject a status whose `hdr_nbytes` and
-entries together exceed `nbytes`, or whose `nbytes` and `domain_nbytes`
-together exceed the reply's payload. When the mappings do not fit in one
-message, the server lists part of them and sets
-`UPCIE_IPC_STATUS_FLAG_MAPS_CUT`. When the clients do not fit either, the
-server lists part of them too and sets `UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT`. A
-message of `UPCIE_IPC_MSG_NBYTES_BASE` has room for at most 29 clients. The
-server SHOULD cut the mappings, and then the clients, rather than the domain's
-blob, which a reader might need whole. The server MUST NOT cut the
-devices or the address spaces.
+below. The entries follow at `hdr_nbytes`: `ndevs` devices, `naspaces` address
+spaces, `nmaps` mappings and `nclients` clients, in that order, each of the
+length the structure gives. A later version appends fields to an entry and to
+the structure, so a reader MUST step by the lengths given and not by the sizes
+the reader was built with. Each length MUST be at least the size that the
+length's structure had in version 0.1, which `UPCIE_IPC_STATUS_*_NBYTES_MIN`
+gives, and a reader MUST reject a status with a shorter length. A reader of an
+entry shorter than its structure MUST take the fields the entry does not give
+as zero, and a version that appends a field MUST give zero the meaning "not
+given". The domain's blob follows the entries, at the offset `nbytes` from the
+start of `struct upcie_ipc_status`, and is `domain_nbytes` long. A reader MUST
+reject a status whose `hdr_nbytes` and entries together exceed `nbytes`, or
+whose `nbytes` and `domain_nbytes` together exceed the reply's payload. When
+the mappings do not fit in one message, the server MUST list part of them and
+MUST set `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`. When the clients do not fit either,
+the server MUST list part of them too and MUST set
+`UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT`. A message of `UPCIE_IPC_MSG_NBYTES_BASE`
+has room for at most 29 clients. The server SHOULD cut the mappings, and then
+the clients, rather than the domain's blob, which a reader might need whole.
+The server MUST NOT cut the devices or the address spaces.
 
 The mappings include, as `UPCIE_IPC_MAP_KIND_DOMAIN`, the regions of the
 server's own memory that the server's domain gave a client.
@@ -1249,9 +1253,9 @@ index of an address space that the server removed after the address space's
 last client went. An address-space entry gives `heap_nbytes` and `heap_used`
 only when the address space holds the heap. The server's domain enters memory
 into an address space of `UPCIE_IPC_ASPACE_KIND_DEVICE`, such as a GPU's
-addresses of a context; the server passes no descriptor of such an address
-space, so the clients of such an address space neither map into the address
-space themselves nor report mappings.
+addresses of a context; the server MUST NOT pass a descriptor of such an
+address space, so the clients of such an address space neither map into the
+address space themselves nor report mappings.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -1323,28 +1327,29 @@ unmapped.
 
 A server always cleans up the memory of a client whose connection closed. A
 domain that cannot delete a queue, or cannot tell that the device has stopped
-using a region, keeps holding the region, or, when the queue is in memory of
-the server's, such as the heap, reports that the domain's release failed. The
-server then MUST make the device reach none of the client's memory before the
-server unmaps anything. The domain first tries a measure that does not affect
-the other clients, such as aborting only that client's queues. When that
-measure fails, the server stops all of the device's DMA, for example by
-clearing Bus Master Enable in the command register or by a function reset,
-marks the device with `UPCIE_IPC_DEV_FLAG_FAILED` in the status, and answers
-`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`,
-`UPCIE_IPC_OP_ATTACH`, `UPCIE_IPC_OP_DMA_MAP` and
-`UPCIE_IPC_OP_CHANNEL_CREATE` for the device with `EIO` until a reset
-succeeds, or until the server sets the device up again and clears the flag.
-The server answers a `DOMAIN` command that acts on the device in the same way,
-as section 6 says. In both cases the server then unmaps and frees the client's
-memory as for any release. No device reaches the old IOVAs, so the server MAY
-give the old IOVAs to a later mapping. Memory the domain entered stays the
-domain's. A server that cannot stop the device MUST leave the client's
-mappings and heap allocations in place rather than give the IOVAs of that
-memory to another client while the device reaches the memory. The mappings and
-heap allocations stay in place until a held region is let go or, when no
-region is held, until the server ends. Stopping the device also stops the
-device for the device's other clients; the cleanup has that cost.
+using a region, MUST keep holding the region, or, when the queue is in memory
+of the server's, such as the heap, MUST report that the domain's release
+failed. The server then MUST make the device reach none of the client's memory
+before the server unmaps anything. The domain SHOULD first try a measure that
+does not affect the other clients, such as aborting only that client's queues.
+When that measure fails, the server MUST stop all of the device's DMA, for
+example by clearing Bus Master Enable in the command register or by a function
+reset, MUST mark the device with `UPCIE_IPC_DEV_FLAG_FAILED` in the status,
+and MUST answer `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`,
+`UPCIE_IPC_OP_DEVICE_REGION_EXPORT`, `UPCIE_IPC_OP_ATTACH`,
+`UPCIE_IPC_OP_DMA_MAP` and `UPCIE_IPC_OP_CHANNEL_CREATE` for the device with
+`EIO` until a reset succeeds, or until the server sets the device up again and
+clears the flag. The server MUST answer a `DOMAIN` command that acts on the
+device in the same way, as section 6 says. In both cases the server MUST then
+unmap and free the client's memory as for any release. No device reaches the
+old IOVAs, so the server MAY give the old IOVAs to a later mapping. Memory the
+domain entered stays the domain's. A server that cannot stop the device MUST
+leave the client's mappings and heap allocations in place rather than give the
+IOVAs of that memory to another client while the device reaches the memory.
+The mappings and heap allocations MUST stay in place until a held region is
+let go or, when no region is held, until the server ends. Stopping the device
+also stops the device for the device's other clients; the cleanup has that
+cost.
 
 ## 11. Channels
 
@@ -1391,7 +1396,7 @@ addresses in that address space. The server MUST answer
 `EPERM`, MUST answer `UPCIE_IPC_OP_HEAP_ALLOC`, `UPCIE_IPC_OP_HEAP_FREE` and
 `UPCIE_IPC_OP_MAP_REPORT` with `EOPNOTSUPP`, and MUST NOT pass such a client
 the address space nor the heap, which every client of the device shares. The
-server chooses the IOVAs of such a client's mappings, and answers with
+server MUST choose the IOVAs of such a client's mappings, and MUST answer with
 `UPCIE_IPC_IOVA_POLICY_ALLOC`. A server MUST limit the bytes such a client
 pins; a limit on the number of the client's mappings alone does not bound the
 bytes.
@@ -1399,12 +1404,12 @@ bytes.
 A device with addresses of its own, such as a GPU with a context per client or
 a device emulated in software, translates those addresses itself, and is in an
 address space of `UPCIE_IPC_ASPACE_KIND_DEVICE`. A mediated client MAY learn
-and name addresses of that address space, as a GPU kernel computes them, since
-the device's translation confines the client to the memory that the server
-mapped in that address space. A server that gives a mediated client's
-attachment such an address space MUST map into that address space only that
-client's regions and the memory the server's domain entered for that client.
-The server can confine a client in an address space of
+and name addresses of that address space, for example the addresses that a GPU
+kernel computes, since the device's translation confines the client to the
+memory that the server mapped in that address space. A server that gives a
+mediated client's attachment such an address space MUST map into that address
+space only that client's regions and the memory the server's domain entered
+for that client. The server can confine a client in an address space of
 `UPCIE_IPC_ASPACE_KIND_DEVICE` only when the address space is the client's
 own. In an address space that the device's clients share, such as one GPU
 context for every client of a card, code that a client runs on the device can
@@ -1428,7 +1433,7 @@ address space of `UPCIE_IPC_ASPACE_KIND_NONE` or in one of
 device, therefore MUST hold a long-term pin on every page the server gives the
 device, as `pin_user_pages()` with `FOLL_LONGTERM` does, from
 `UPCIE_IPC_OP_DMA_MAP` until the device no longer reaches the page, and MUST
-answer `UPCIE_IPC_OP_DMA_MAP` of a memfd from such a client with `EOPNOTSUPP`
+answer `UPCIE_IPC_OP_DMA_MAP` of a memfd from that client with `EOPNOTSUPP`
 when the server cannot hold that pin. A device emulated in software reaches
 the memory through the server's own mapping, so the server gives the emulated
 device no physical address and needs no such pin.
@@ -1464,13 +1469,14 @@ line of 64 bytes that only the ring's consumer writes, and the ring's slots:
 :end-at: "#define UPCIE_RING_FLAG_WAKE_AT "
 ```
 
-A channel's two rings complete with a completion ring: the server consumes
-the submission ring and produces the completion ring, and the client produces
-the submission ring and consumes the completion ring. In a channel the two
-lines of a ring are adjacent, as in `struct upcie_ring`, and neither the
-client nor the server writes `stop`, `state`, `completed`, `fail_req`,
-`fail_status` or `fail_info`; these fields stay zero. The submission
-ring's `struct upcie_ring` is at offset zero of the channel's memory, and the
+A channel has two rings, a submission ring and the submission ring's
+completion ring, as `upcie_ring.h` defines a completion ring: the server
+consumes the submission ring and produces the completion ring, and the client
+produces the submission ring and consumes the completion ring. In a channel
+the two lines of a ring are adjacent, as in `struct upcie_ring`, and the
+client and the server MUST NOT write `stop`, `state`, `completed`, `fail_req`,
+`fail_status` or `fail_info`; these fields stay zero. The submission ring's
+`struct upcie_ring` is at offset zero of the channel's memory, and the
 completion ring's at the first multiple of 64 bytes after the submission
 ring's slots:
 
@@ -1501,39 +1507,41 @@ slot before the consumer writes, with release ordering, a `head` past that
 slot, and a producer MUST read `head` with acquire ordering before the
 producer writes the slot again.
 
-A party that can make no progress MAY ask to be woken: the party sets
+A party that can make no progress MAY ask to be woken: the party MUST set
 `UPCIE_RING_FLAG_NEED_WAKEUP` in the `flags` of the party's own line of the
-ring the party waits on, then reads again what the party depends on, and waits
-only while the party still can make no progress. The write of `flags` and the
-reads after that write MUST be sequentially consistent. The party clears the
-flag when the party resumes. The client sets the flag in the completion ring's
-consumer line while that ring is empty, and depends on the completion ring's
-`tail`. The server sets the flag in the submission ring's consumer line while
-that ring is empty, and depends on the submission ring's `tail`. The server
-sets the flag in the completion ring's producer line while every credit
-is held, and depends on the completion ring's `head`.
+ring the party waits on, then MUST read again what the party depends on, and
+MUST wait only while the party still can make no progress. The write of
+`flags` and the reads after that write MUST be sequentially consistent. The
+party MUST clear the flag when the party resumes. The client sets the flag in
+the completion ring's consumer line while that ring is empty, and depends on
+the completion ring's `tail`. The server sets the flag in the submission
+ring's consumer line while that ring is empty, and depends on the submission
+ring's `tail`. The server sets the flag in the completion ring's producer line
+while every credit is held, and depends on the completion ring's `head`.
 
 A client that waits for more than one completion MAY write, in the completion
 ring's consumer `wake_at`, the `tail` the client waits for, and set
 `UPCIE_RING_FLAG_WAKE_AT` together with `UPCIE_RING_FLAG_NEED_WAKEUP`. The
-client writes `wake_at` before the flags, with release ordering, and `wake_at`
-MUST be at least 1 and at most the completion ring's `nslots` past the
-completion ring's `head`. The server reads `wake_at` after the server reads
-the flags, with acquire ordering, and MUST wake the client once the `tail` the
-server writes has reached `wake_at`, and SHOULD NOT wake the client before.
-The client MUST read `tail` again after every wake-up, so a server that wakes
-the client earlier is correct, only slower. Without `UPCIE_RING_FLAG_WAKE_AT`,
-the server ignores `wake_at`.
+client MUST write `wake_at` before the flags, with release ordering, and
+`wake_at` MUST be at least 1 and at most the completion ring's `nslots` past
+the completion ring's `head`. The server MUST read `wake_at` after the server
+reads the flags, with acquire ordering, and MUST wake the client once the
+`tail` the server writes has reached `wake_at`, and SHOULD NOT wake the client
+before. The client MUST read `tail` again after every wake-up, so a server
+that wakes the client earlier is correct, only slower. Without
+`UPCIE_RING_FLAG_WAKE_AT`, the server MUST ignore `wake_at`.
 
-The server writes the completion ring's `tail`, then reads the completion
-ring's consumer `flags`, and wakes the client when
-`UPCIE_RING_FLAG_NEED_WAKEUP` is set. The client writes the submission ring's
-`tail`, then reads the submission ring's consumer `flags`, and wakes the
-server when `UPCIE_RING_FLAG_NEED_WAKEUP` is set. The client writes the
-completion ring's `head`, then reads the completion ring's producer `flags`,
-and wakes the server when `UPCIE_RING_FLAG_NEED_WAKEUP` is set. That write and
-that read MUST be sequentially consistent too, so that either the waiting
-party sees the write or the writing party sees the flag.
+The server MUST write the completion ring's `tail`, then read the completion
+ring's consumer `flags`, and MUST wake the client when
+`UPCIE_RING_FLAG_NEED_WAKEUP` is set, subject to `wake_at` as the paragraph
+above says. The client MUST write the submission ring's `tail`, then read the
+submission ring's consumer `flags`, and MUST wake the server when
+`UPCIE_RING_FLAG_NEED_WAKEUP` is set. The client MUST write the completion
+ring's `head`, then read the completion ring's producer `flags`, and MUST wake
+the server when `UPCIE_RING_FLAG_NEED_WAKEUP` is set. Each of these three
+writes and the read that follows the write MUST be sequentially consistent, so
+that either the waiting party sees the write or the writing party sees the
+flag.
 
 ### Wake-ups
 
@@ -1550,11 +1558,11 @@ again.
 The two ends are separate open file descriptions, so nothing the client does
 to the client's end, such as clearing `O_NONBLOCK` or leaving wake-ups unread,
 makes the server's end block. A server MUST send a wake-up without waiting,
-for example with `MSG_DONTWAIT`, and treats a socket that takes no more data
-as a socket on which a wake-up already waits. A server MUST read its end
+for example with `MSG_DONTWAIT`, and MUST treat a socket that takes no more
+data as a socket on which a wake-up already waits. A server MUST read its end
 without waiting, and MAY read a bounded number of wake-ups at a time. A server
-sends with `MSG_NOSIGNAL`, so that a client that shut its end down does not
-stop the server.
+MUST send with `MSG_NOSIGNAL`, so that a client that shut its end down does
+not stop the server.
 
 A read of zero bytes means either that the client closed or shut down the
 client's end, or that the client sent an empty message, and the server cannot
@@ -1586,10 +1594,11 @@ connection that waits for an answer.
 :end-at: "};"
 ```
 
-Every request starts with `struct upcie_ring_req`, and every completion
-with `struct upcie_ring_cpl`; the domain defines `opcode`, `flags` and the
-rest, for a request by its slots together. The server MUST complete every request it takes
-exactly once, with the request's `tag`.
+Every request starts with `struct upcie_ring_req`, and every completion with
+`struct upcie_ring_cpl`; the domain defines `opcode`, `flags`, and the bytes
+after the structure, which for a request are the bytes of all of the request's
+slots together. The server MUST complete every request it takes exactly once,
+with the request's `tag`.
 
 When the reply to `UPCIE_IPC_OP_CHANNEL_CREATE` does not set
 `UPCIE_IPC_CHANNEL_FLAG_IN_ORDER`, the server MAY complete the channel's
@@ -1718,14 +1727,14 @@ A channel has a credit per slot of its completion ring. A request holds one
 credit, whatever the number of slots the request takes in the submission ring,
 from when the server takes the request from the submission ring until the
 client has consumed the request's completion, that is, until the completion
-ring's `head` has passed that completion. The server counts the credits held
-from the server's own count of the completions the server placed, published or
-not, and MUST NOT take a request while every credit is held. The completion
-ring then always has room for the completion of a request the server took, and
-the server never waits for a client. A server MAY take fewer requests than the
-credits allow, so that the device holds fewer of a channel's requests. A
-client MAY place more requests than the channel has credits; the requests
-without a credit wait in the submission ring.
+ring's `head` has passed that completion. The server MUST count the credits
+held from the server's own count of the completions the server placed,
+published or not, and MUST NOT take a request while every credit is held. The
+completion ring then always has room for the completion of a request the
+server took, and the server never waits for a client. A server MAY take fewer
+requests than the credits allow, so that the device holds fewer of a channel's
+requests. A client MAY place more requests than the channel has credits; the
+requests without a credit wait in the submission ring.
 
 ### What the server trusts
 
@@ -1802,12 +1811,12 @@ client maps at later, and the delegated client's `UPCIE_IPC_OP_DMA_MAP` then
 fails. A server that serves both kinds of client SHOULD choose
 IOVAs from a window that no process address reaches.
 
-A server limits each client's channels, regions and mappings, and each
-client's pinned memory. It does not limit the connections of one user id; a
-server that admits users who do not trust each other limits those in its
-admission.
+A server MUST limit each client's channels, regions and mappings. A server
+limits each client's pinned memory. The protocol sets no limit on the
+connections of one user id. A server that admits users who do not trust each
+other limits the connections of each user id when the server admits a peer.
 
-The server releases the mappings of a client that dies, as section 10
+The server MUST release the mappings of a client that dies, as section 10
 describes. When a server's domain does not stop the device first, the device
 can still reach memory that the server then frees.
 
