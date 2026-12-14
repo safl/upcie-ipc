@@ -1177,7 +1177,7 @@ static inline int
 upcie_server_heap_alloc(struct upcie_server *srv, struct upcie_server_conn *conn, uint64_t nbytes,
 			uint64_t align, uint64_t *offset, uint64_t *alloc_nbytes)
 {
-	size_t at = 0;
+	size_t at = 0, heap_align;
 	int err;
 
 	if (srv->domain.heap_alloc && !srv->domain.heap_free) {
@@ -1194,14 +1194,13 @@ upcie_server_heap_alloc(struct upcie_server *srv, struct upcie_server_conn *conn
 		}
 		return err;
 	}
-	err = dmamem_heap_alloc_aligned(srv->heap, nbytes, align ? align : srv->heap->alignment,
-					&at);
+	heap_align = dmamem_heap_alignment(srv->heap);
+	err = dmamem_heap_alloc_aligned(srv->heap, nbytes, align ? align : heap_align, &at);
 	if (err) {
 		return err;
 	}
 	*offset = at;
-	*alloc_nbytes = ((nbytes + srv->heap->alignment - 1) / srv->heap->alignment) *
-			srv->heap->alignment;
+	*alloc_nbytes = ((nbytes + heap_align - 1) / heap_align) * heap_align;
 
 	return 0;
 }

@@ -667,7 +667,7 @@ that the built-ins match what `upcie --list-cmds` prints with
 ### The built-in commands
 
 `upcie env`, `upcie perf` and `upcie test` are built into uPCIe's `upcie`,
-and uPCIe's docs/src/upcie-command.md describes them. upcie-ipc installs
+and uPCIe's docs/src/upcie-cli.md describes them. upcie-ipc installs
 `upcie conform` as a program on the exec path, and docs/src/tools.md
 describes it. The others are proposed. Each
 prints its result as YAML, as `xnvme list`, `xnvme env` and `xnvme driver`
