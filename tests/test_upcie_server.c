@@ -2211,7 +2211,8 @@ granule_free(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn), uint64_t o
 	g->nfrees += 1;
 }
 
-static uint64_t g_heap_align; ///< The alignment heap_op() asks for
+static uint64_t g_heap_align;  ///< The alignment heap_op() asks for
+static uint64_t g_heap_nbytes; ///< The length of heap_op()'s reply
 
 static int
 heap_op(struct upcie_server *srv, uint16_t op, uint64_t nbytes, uint64_t *offset,
@@ -2228,6 +2229,7 @@ heap_op(struct upcie_server *srv, uint16_t op, uint64_t nbytes, uint64_t *offset
 
 	n = upcie_server_dispatch(srv, &srv->conns[0], &alloc.hdr, NULL, 0, reply_fds,
 				  &reply_nfds);
+	g_heap_nbytes = alloc.nbytes;
 	*offset = alloc.offset;
 	if (region) {
 		*region = alloc.region;
@@ -2285,8 +2287,8 @@ test_a_heap_without_an_iommu_translates_per_granule(void)
 	srv.conns[0].devs = 1;
 	srv.conns[0].aspaces[0] = 0;
 
-	n = heap_op(&srv, UPCIE_IPC_OP_HEAP_ALLOC, 3 * GRANULE_NBYTES, &offset, &region);
-	if ((n < 0) || (offset >= GRANULE_NBYTES)) {
+	n = heap_op(&srv, UPCIE_IPC_OP_HEAP_ALLOC, 3 * GRANULE_NBYTES - 1, &offset, &region);
+	if ((n < 0) || (offset >= GRANULE_NBYTES) || (g_heap_nbytes != 3 * GRANULE_NBYTES)) {
 		printf("# FAILED: HEAP_ALLOC; n(%d) offset(0x%" PRIx64 ")\n", n, offset);
 		goto out;
 	}
@@ -2372,7 +2374,7 @@ test_the_domain_allocates_the_heap(void)
 	n = heap_op(&srv, UPCIE_IPC_OP_HEAP_ALLOC, 4096, &offset, &region);
 	map = upcie_server_region_find(&srv.conns[0], region);
 	if ((n < 0) || (g.nallocs != 1) || (offset != 0) || !map ||
-	    (map->status.nbytes != GRANULE_NBYTES)) {
+	    (map->status.nbytes != GRANULE_NBYTES) || (g_heap_nbytes != GRANULE_NBYTES)) {
 		printf("# FAILED: an allocation by the domain; n(%d) nallocs(%u)\n", n, g.nallocs);
 		goto out;
 	}

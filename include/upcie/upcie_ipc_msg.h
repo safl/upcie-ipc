@@ -548,7 +548,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_event, bdf) == 40, "upcie_i
 struct upcie_ipc_heap_alloc {
 	/** The header */
 	struct upcie_ipc_hdr hdr;
-	/** Command: how much is wanted */
+	/** Command: how much is wanted; reply: how much was allocated */
 	uint64_t nbytes;
 	/** Command: alignment of the start, 0 for the heap's default */
 	uint64_t align;

@@ -850,9 +850,10 @@ A failed `UPCIE_IPC_OP_DETACH` MUST change nothing of the client's.
 An allocation belongs to the client that made it. The reply gives the
 allocation's offset in the heap and the allocation's region handle, as section
 11 describes. The server MAY allocate more than `nbytes`, in a granule or
-alignment of the server's own, and the status gives the length the server
-allocated. The server MUST ignore `dev_index`, since every device shares the
-heap. Neither the command nor the reply carries a descriptor.
+alignment of the server's own, and MUST answer in the reply's `nbytes` the
+length the server allocated, which the status gives too. The server MUST
+ignore `dev_index`, since every device shares the heap. Neither the command
+nor the reply carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c

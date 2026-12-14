@@ -3381,6 +3381,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			if (srv->heap->dmem->translator == DMAMEM_XLATE_LUT) {
 				map->lut = srv->heap->dmem;
 			}
+			alloc->nbytes = nbytes;
 			alloc->offset = offset;
 			alloc->region = upcie_server_region_set(
 				conn, map, UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE);
