@@ -15,10 +15,13 @@
  * properties that change with the mappings it holds, and by a capability of
  * its domain's. Asked to, it sends notices, more than a socket takes at once,
  * and stops reading a connection until another client says go on. The clients
- * connect to it by path, as clients of a real server do.
+ * connect to it by path, as clients of a real server do. The tests of device
+ * memory start a server of their own, in the process, whose domain allocates
+ * from a range of addresses and exports a memfd in place of a dma-buf.
  */
 #define _GNU_SOURCE
 #include <upcie/upcie_ipc_all.h>
+#include <dirent.h>
 #include <sys/wait.h>
 
 #define SERVER_MSG_NBYTES_MAX (16 * 1024)
@@ -3750,6 +3753,1437 @@ out:
 	return ret;
 }
 
+/**
+ * Device memory of DEVMEM_NPAGES pages from DEVMEM_BASE, of which the
+ * device's BAR reaches the first DEVMEM_BAR_PAGES; an allocation's cookie is
+ * its first page and, from bit 32, its number of pages
+ */
+#define DEVMEM_BASE 0x40000000ULL
+#define DEVMEM_PAGE_NBYTES 4096ULL
+#define DEVMEM_NPAGES 16
+#define DEVMEM_BAR_PAGES 8
+
+struct devmem {
+	struct upcie_server srv;
+	uint32_t used;     ///< A page per bit, allocated or kept out after an export
+	uint32_t quota;    ///< Pages the client's user may be charged; 0 for no limit
+	uint32_t charged;  ///< Pages charged to the client's user, kept-out ones included
+	uint64_t short_by; ///< Report an allocation this much shorter than it is
+	uint64_t skew;     ///< Report an address this far past the allocation
+	int alloc_err;     ///< When set, device_mem_alloc fails with it
+	int export_err;    ///< When set, device_mem_export fails with it
+	int export_nofd;   ///< When set, device_mem_export succeeds without a descriptor
+	uint32_t nallocs;
+	uint32_t nfrees;
+	uint32_t nfrees_exported;       ///< Frees told that a range of the allocation was exported
+	uint32_t free_dev;              ///< The device the last free named
+	uint32_t free_client;           ///< The client the last free named
+	uint64_t free_iova;             ///< The address the last free named
+	uint64_t free_nbytes;           ///< The length the last free named
+	int free_device_mem;            ///< map->device_mem of the last free
+	int release_err;                ///< What devmem_release returns
+	int stop_err;                   ///< What devmem_stop returns
+	uint32_t nreleases;             ///< Calls of devmem_release
+	uint32_t nfrees_at_release;     ///< nfrees when devmem_release was called
+	uint32_t ndetaches;             ///< Calls of devmem_detach
+	uint32_t nresets;               ///< Resets the domain made
+	uint8_t own_aspace;             ///< Where devmem_attach_own puts the attachment
+	struct upcie_ipc_attach attach; ///< The reply to the client's ATTACH
+};
+
+static struct devmem g_devmem;
+
+static int
+devmem_alloc(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
+	     uint32_t UPCIE_UNUSED(dev_index), uint64_t nbytes, uint64_t align, uint64_t *address,
+	     uint64_t *alloc_nbytes, uint64_t *cookie)
+{
+	struct devmem *dm = arg;
+	uint64_t n = (nbytes + DEVMEM_PAGE_NBYTES - 1) / DEVMEM_PAGE_NBYTES;
+	uint64_t step = (align > DEVMEM_PAGE_NBYTES) ? align / DEVMEM_PAGE_NBYTES : 1;
+
+	if (dm->alloc_err) {
+		return dm->alloc_err;
+	}
+	if (nbytes > DEVMEM_NPAGES * DEVMEM_PAGE_NBYTES) {
+		return -ENOMEM;
+	}
+	if (dm->quota && (dm->charged + n > dm->quota)) {
+		return -EDQUOT;
+	}
+	for (uint64_t first = 0; first + n <= DEVMEM_NPAGES; first += step) {
+		uint32_t bits = (uint32_t)(((1ULL << n) - 1) << first);
+
+		if (!(dm->used & bits)) {
+			dm->used |= bits;
+			dm->charged += (uint32_t)n;
+			dm->nallocs += 1;
+			*address = DEVMEM_BASE + first * DEVMEM_PAGE_NBYTES + dm->skew;
+			*alloc_nbytes = n * DEVMEM_PAGE_NBYTES - dm->short_by;
+			*cookie = first | (n << 32);
+			return 0;
+		}
+	}
+
+	return -ENOMEM;
+}
+
+static void
+devmem_free(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
+	    const struct upcie_server_map *map, int exported)
+{
+	struct devmem *dm = arg;
+	uint64_t first = map->cookie & UINT32_MAX, n = map->cookie >> 32;
+
+	dm->nfrees += 1;
+	dm->free_dev = map->dev_index;
+	dm->free_client = map->status.client;
+	dm->free_iova = map->status.iova;
+	dm->free_nbytes = map->status.nbytes;
+	dm->free_device_mem = map->device_mem;
+	// Exported memory stays out, and charged, until the device is closed
+	if (exported) {
+		dm->nfrees_exported += 1;
+		return;
+	}
+	dm->used &= ~(uint32_t)(((1ULL << n) - 1) << first);
+	dm->charged -= (uint32_t)n;
+}
+
+static int
+devmem_export(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
+	      const struct upcie_server_map *map, uint64_t offset, uint64_t nbytes, int *fd)
+{
+	struct devmem *dm = arg;
+
+	if (dm->export_err) {
+		return dm->export_err;
+	}
+	if (dm->export_nofd) {
+		*fd = -1;
+		return 0;
+	}
+	if (map->status.iova + offset + nbytes >
+	    DEVMEM_BASE + DEVMEM_BAR_PAGES * DEVMEM_PAGE_NBYTES) {
+		return -ERANGE;
+	}
+	// A memfd stands in for the dma-buf
+	*fd = memfd_create("upcie-test-devmem", MFD_CLOEXEC);
+	if ((*fd >= 0) && ftruncate(*fd, (off_t)nbytes)) {
+		close(*fd);
+		*fd = -1;
+	}
+
+	return (*fd < 0) ? -EIO : 0;
+}
+
+static int
+devmem_release(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn))
+{
+	struct devmem *dm = arg;
+
+	dm->nreleases += 1;
+	dm->nfrees_at_release = dm->nfrees;
+
+	return dm->release_err;
+}
+
+static int
+devmem_stop(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
+	    uint32_t UPCIE_UNUSED(dev_index))
+{
+	struct devmem *dm = arg;
+
+	return dm->stop_err;
+}
+
+static int
+devmem_detach(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
+	      uint32_t UPCIE_UNUSED(dev_index))
+{
+	struct devmem *dm = arg;
+
+	dm->ndetaches += 1;
+
+	return 0;
+}
+
+static int
+devmem_reset(void *arg, uint32_t UPCIE_UNUSED(dev_index))
+{
+	struct devmem *dm = arg;
+
+	dm->nresets += 1;
+
+	return 0;
+}
+
+/**
+ * Put the client's attachment in the address space dm->own_aspace, as a GPU
+ * context per client
+ */
+static int
+devmem_attach_own(void *arg, struct upcie_server_conn *conn, uint32_t dev_index,
+		  uint8_t UPCIE_UNUSED(arrangement))
+{
+	struct devmem *dm = arg;
+
+	return upcie_server_conn_aspace(&dm->srv, conn, dev_index, dm->own_aspace);
+}
+
+static enum upcie_server_admit
+devmem_admit_mediated(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
+{
+	return UPCIE_SERVER_ADMIT_MEDIATED;
+}
+
+/**
+ * Start a server of two devices with device memory, and connect a client to
+ * it in the process, attached to device 0 unless attach is 0; with kind not 0,
+ * device 0 is in an address space of that kind, index 1, and with mediated not
+ * 0 the server mediates the client
+ */
+static int
+devmem_open(struct devmem *dm, struct upcie_ipc_conn *conn, int attach, uint8_t kind, int mediated)
+{
+	int heap_fd, aspace_fd, err;
+	uint8_t aspace;
+
+	memset(dm, 0, sizeof(*dm));
+	if (upcie_server_init(&dm->srv)) {
+		return -1;
+	}
+	dm->srv.ndevs = 2;
+	snprintf(dm->srv.devs[0].status.bdf, sizeof(dm->srv.devs[0].status.bdf), "0000:00:00.0");
+	snprintf(dm->srv.devs[1].status.bdf, sizeof(dm->srv.devs[1].status.bdf), "0000:00:01.0");
+	if (kind &&
+	    (upcie_server_aspace_add(&dm->srv, kind, UPCIE_IPC_IOVA_POLICY_ALLOC, 0, 0, &aspace) ||
+	     upcie_server_dev_aspace(&dm->srv, 0, aspace))) {
+		upcie_server_term(&dm->srv);
+		return -1;
+	}
+	if (mediated) {
+		dm->srv.admit = devmem_admit_mediated;
+		dm->srv.pin_max_nbytes = 1 << 20;
+	}
+	dm->srv.domain = (struct upcie_server_domain){
+		.name = "devmem 1",
+		.arg = dm,
+		.device_mem_alloc = devmem_alloc,
+		.device_mem_free = devmem_free,
+		.device_mem_export = devmem_export,
+	};
+	err = upcie_server_connect_local(&dm->srv, conn, 0);
+	if (!err && attach) {
+		err = upcie_ipc_conn_attach(conn, 0, &dm->attach, &heap_fd, &aspace_fd);
+	}
+	if (err) {
+		printf("# FAILED: connect and attach; err(%d)\n", err);
+		upcie_ipc_conn_close(conn);
+		upcie_server_term(&dm->srv);
+		return -1;
+	}
+
+	return 0;
+}
+
+/**
+ * The number of descriptors the process has open
+ */
+static int
+fds_open(void)
+{
+	DIR *dir = opendir("/proc/self/fd");
+	struct dirent *de;
+	int n = 0;
+
+	if (!dir) {
+		return -1;
+	}
+	while ((de = readdir(dir))) {
+		n += (de->d_name[0] != '.') ? 1 : 0;
+	}
+	closedir(dir);
+
+	return n;
+}
+
+static void
+devmem_close(struct devmem *dm, struct upcie_ipc_conn *conn)
+{
+	upcie_server_disconnect_local(&dm->srv, conn);
+	upcie_server_term(&dm->srv);
+}
+
+/**
+ * Send a command of a device memory operation as it is, with its flags
+ */
+static int
+devmem_raw(struct upcie_ipc_conn *conn, uint16_t op, uint64_t region, uint64_t offset,
+	   uint64_t nbytes, uint32_t flags)
+{
+	union {
+		struct upcie_ipc_device_mem mem;
+		struct upcie_ipc_device_mem_export ex;
+	} msg;
+
+	memset(&msg, 0, sizeof(msg));
+	msg.mem.hdr.op = op;
+	if (op == UPCIE_IPC_OP_DEVICE_MEM_EXPORT) {
+		msg.ex.hdr.nbytes = sizeof(msg.ex);
+		msg.ex.region = region;
+		msg.ex.offset = offset;
+		msg.ex.nbytes = nbytes;
+		msg.ex.flags = flags;
+	} else {
+		msg.mem.hdr.nbytes = sizeof(msg.mem);
+		msg.mem.region = region;
+		msg.mem.nbytes = nbytes;
+		msg.mem.flags = flags;
+	}
+
+	return upcie_ipc_conn_request(conn, &msg.mem.hdr, sizeof(msg), NULL, 0, NULL, NULL);
+}
+
+/**
+ * Send DEVICE_MEM_EXPORT of the first page of region with hdr.dev_index set to
+ * dev_index, and close the dma-buf
+ */
+static int
+devmem_export_naming(struct upcie_ipc_conn *conn, uint64_t region, uint32_t dev_index)
+{
+	struct upcie_ipc_device_mem_export msg = {
+		.hdr = {.op = UPCIE_IPC_OP_DEVICE_MEM_EXPORT,
+			.nbytes = sizeof(msg),
+			.dev_index = dev_index},
+		.region = region,
+		.nbytes = DEVMEM_PAGE_NBYTES,
+	};
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0;
+	int err;
+
+	err = upcie_ipc_conn_request(conn, &msg.hdr, sizeof(msg), NULL, 0, fds, &nfds);
+	upcie_ipc_fds_close(fds, &nfds);
+
+	return err;
+}
+
+/**
+ * DEVICE_MEM_ALLOC needs an attachment and valid arguments, gives the length
+ * allocated, the region and the device's address, and lists the allocation in
+ * the status; the domain's ENOMEM and EDQUOT reach the client
+ */
+static int
+test_device_memory_is_allocated(void)
+{
+	struct devmem *dm = &g_devmem;
+	uint8_t buf[4096] __attribute__((aligned(8)));
+	struct upcie_ipc_status_client client;
+	struct upcie_ipc_device_mem mem, aligned;
+	struct upcie_ipc_status_map entry;
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_attach reply;
+	struct upcie_ipc_conn conn;
+	int heap_fd, aspace_fd, err, ret = -1;
+
+	if (devmem_open(dm, &conn, 0, UPCIE_IPC_ASPACE_KIND_DEVICE, 0)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem);
+	if (err != -EPERM) {
+		printf("# FAILED: DEVICE_MEM_ALLOC before ATTACH; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_attach(&conn, 0, &reply, &heap_fd, &aspace_fd);
+	if (err) {
+		printf("# FAILED: attach; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 2, 4096, 0, &mem);
+	if (err != -ENODEV) {
+		printf("# FAILED: DEVICE_MEM_ALLOC of no device; err(%d)\n", err);
+		goto out;
+	}
+
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 5000, 0, &mem);
+	if (err || (mem.nbytes != 2 * DEVMEM_PAGE_NBYTES) || (mem.address != DEVMEM_BASE) ||
+	    !mem.region || mem.flags || mem._rsvd || (dm->nallocs != 1)) {
+		printf("# FAILED: DEVICE_MEM_ALLOC; err(%d) nbytes(%" PRIu64 ") address(0x%" PRIx64
+		       ")\n",
+		       err, mem.nbytes, mem.address);
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 4 * DEVMEM_PAGE_NBYTES, &aligned);
+	if (err || (aligned.address != DEVMEM_BASE + 4 * DEVMEM_PAGE_NBYTES) ||
+	    (aligned.region == mem.region)) {
+		printf("# FAILED: an aligned DEVICE_MEM_ALLOC; err(%d) address(0x%" PRIx64 ")\n",
+		       err, aligned.address);
+		goto out;
+	}
+
+	status = conn_status(&conn, buf, sizeof(buf));
+	if (!status || (status->nmaps != 2) ||
+	    upcie_ipc_status_entry_copy(status, UPCIE_IPC_STATUS_PART_MAP, 0, &entry,
+					sizeof(entry)) ||
+	    upcie_ipc_status_entry_copy(status, UPCIE_IPC_STATUS_PART_CLIENT, 0, &client,
+					sizeof(client))) {
+		printf("# FAILED: the status of the allocations\n");
+		goto out;
+	}
+	if ((entry.kind != UPCIE_IPC_MAP_KIND_DOMAIN) || (entry.iova != DEVMEM_BASE) ||
+	    (entry.nbytes != 2 * DEVMEM_PAGE_NBYTES) || (entry.aspace != 1) ||
+	    (client.nmaps[UPCIE_IPC_MAP_KIND_DOMAIN] != 2) ||
+	    (client.map_nbytes[UPCIE_IPC_MAP_KIND_DOMAIN] != 3 * DEVMEM_PAGE_NBYTES)) {
+		printf("# FAILED: the status lists kind(%u) iova(0x%" PRIx64 ") nbytes(%" PRIu64
+		       ")\n",
+		       entry.kind, entry.iova, entry.nbytes);
+		goto out;
+	}
+
+	{
+		const struct {
+			uint64_t nbytes, align;
+			uint32_t flags;
+			int err;
+		} cases[] = {
+			{0, 0, 0, -EINVAL},
+			{4096, 3, 0, -EINVAL},
+			{4096, 0, 1, -EINVAL},
+			{(DEVMEM_NPAGES + 1) * DEVMEM_PAGE_NBYTES, 0, 0, -ENOMEM},
+		};
+
+		for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+			struct upcie_ipc_device_mem cmd = {
+				.hdr = {.op = UPCIE_IPC_OP_DEVICE_MEM_ALLOC,
+					.nbytes = sizeof(cmd)},
+				.nbytes = cases[i].nbytes,
+				.align = cases[i].align,
+				.flags = cases[i].flags,
+			};
+
+			err = upcie_ipc_conn_request(&conn, &cmd.hdr, sizeof(cmd), NULL, 0, NULL,
+						     NULL);
+			if (err != cases[i].err) {
+				printf("# FAILED: case %zu; err(%d) not %d\n", i, err,
+				       cases[i].err);
+				goto out;
+			}
+		}
+	}
+	dm->quota = dm->charged + 1;
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 2 * DEVMEM_PAGE_NBYTES, 0, &mem);
+	if ((err != -EDQUOT) || (dm->nallocs != 2)) {
+		printf("# FAILED: DEVICE_MEM_ALLOC over the quota; err(%d)\n", err);
+		goto out;
+	}
+	dm->quota = 0;
+	dm->alloc_err = 1;
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem);
+	dm->alloc_err = 0;
+	if (err != -EIO) {
+		printf("# FAILED: a positive error of device_mem_alloc; err(%d)\n", err);
+		goto out;
+	}
+	mem = (struct upcie_ipc_device_mem){
+		.hdr = {.op = UPCIE_IPC_OP_DEVICE_MEM_ALLOC, .nbytes = sizeof(mem)},
+		.nbytes = 4096,
+		._rsvd = 0xff,
+	};
+	err = upcie_ipc_conn_request(&conn, &mem.hdr, sizeof(mem), NULL, 0, NULL, NULL);
+	if (err || mem._rsvd) {
+		printf("# FAILED: the reply's _rsvd; err(%d) _rsvd(0x%x)\n", err, mem._rsvd);
+		goto out;
+	}
+	ret = 0;
+out:
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * DEVICE_MEM_FREE frees only the client's device memory, not while a request
+ * holds it, and returns it to the domain; a domain cannot remove it as a
+ * region of its own
+ */
+static int
+test_device_memory_is_freed(void)
+{
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem;
+	struct upcie_server_map *held = NULL;
+	struct upcie_ipc_conn conn;
+	uint64_t entered = 0, iova = 0;
+	int err, ret = -1;
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem);
+	if (err || (mem.address != DEVMEM_BASE) ||
+	    upcie_server_region_enter(&dm->srv, &dm->srv.conns[0], 0, 0x1000, 4096,
+				      UPCIE_IPC_DMA_MAP_NO_DESC, UPCIE_IPC_DMA_MAP_FLAG_READ,
+				      &entered)) {
+		printf("# FAILED: allocate, and enter a region of the domain's; err(%d) "
+		       "address(0x%" PRIx64 ")\n",
+		       err, mem.address);
+		goto out;
+	}
+	{
+		const struct {
+			uint64_t region;
+			uint32_t flags;
+			int err;
+		} cases[] = {
+			{0, 0, -ENOENT},
+			{mem.region + (1ULL << 32), 0, -ENOENT},
+			{entered, 0, -ENOENT},
+			{mem.region, 1, -EINVAL},
+		};
+
+		for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+			err = devmem_raw(&conn, UPCIE_IPC_OP_DEVICE_MEM_FREE, cases[i].region, 0,
+					 0, cases[i].flags);
+			if (err != cases[i].err) {
+				printf("# FAILED: case %zu; err(%d) not %d\n", i, err,
+				       cases[i].err);
+				goto out;
+			}
+		}
+	}
+	if (upcie_server_region_remove(&dm->srv.conns[0], mem.region) != -ENOENT) {
+		printf("# FAILED: the domain removed device memory as a region of its own\n");
+		goto out;
+	}
+
+	err = upcie_server_region_get(
+		&dm->srv.conns[0],
+		&(struct upcie_ipc_ring_buf){.region = mem.region, .nbytes = 4096},
+		UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held);
+	if (err || (iova != DEVMEM_BASE)) {
+		printf("# FAILED: a request holds the memory; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_free(&conn, mem.region);
+	upcie_server_region_put(held);
+	if ((err != -EBUSY) || dm->nfrees) {
+		printf("# FAILED: DEVICE_MEM_FREE of held memory; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_free(&conn, mem.region);
+	if (err || (dm->nfrees != 1) || dm->nfrees_exported || dm->used || dm->charged) {
+		printf("# FAILED: DEVICE_MEM_FREE; err(%d) nfrees(%u) used(0x%x)\n", err,
+		       dm->nfrees, dm->used);
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_free(&conn, mem.region);
+	if (err != -ENOENT) {
+		printf("# FAILED: a second DEVICE_MEM_FREE; err(%d)\n", err);
+		goto out;
+	}
+	ret = 0;
+out:
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * DEVICE_MEM_EXPORT checks the range against the allocation, passes the
+ * domain's EACCES and ERANGE, carries one descriptor, and marks the
+ * allocation, so that its free, by FREE or by the release, tells the domain
+ */
+static int
+test_device_memory_is_exported(void)
+{
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem, far, kept;
+	struct upcie_ipc_device_mem_export ex;
+	struct upcie_ipc_conn conn;
+	struct stat st;
+	uint64_t entered = 0;
+	uint32_t nfds = 0;
+	int fd = -1, nfds_open, err, ret = -1;
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	if (upcie_ipc_conn_device_mem_alloc(&conn, 0, 2 * DEVMEM_PAGE_NBYTES, 0, &mem) ||
+	    upcie_ipc_conn_device_mem_alloc(&conn, 0, 6 * DEVMEM_PAGE_NBYTES, 0, &kept) ||
+	    upcie_ipc_conn_device_mem_alloc(&conn, 0, DEVMEM_PAGE_NBYTES, 0, &far) ||
+	    upcie_server_region_enter(&dm->srv, &dm->srv.conns[0], 0, 0x1000, 4096,
+				      UPCIE_IPC_DMA_MAP_NO_DESC, UPCIE_IPC_DMA_MAP_FLAG_READ,
+				      &entered)) {
+		printf("# FAILED: allocate, and enter a region of the domain's\n");
+		goto out;
+	}
+	{
+		const struct {
+			uint64_t region, offset, nbytes;
+			uint32_t flags;
+			int err;
+		} cases[] = {
+			{0, 0, 4096, 0, -ENOENT},
+			{entered, 0, 4096, 0, -ENOENT},
+			{mem.region, 0, 4096, 1, -EINVAL},
+			{mem.region, 0, 0, 0, -EINVAL},
+			{mem.region, 2 * DEVMEM_PAGE_NBYTES, 1, 0, -EINVAL},
+			{mem.region, 3 * DEVMEM_PAGE_NBYTES, 1, 0, -EINVAL},
+			{mem.region, 4096, 2 * DEVMEM_PAGE_NBYTES - 4095, 0, -EINVAL},
+			{mem.region, 4096, 2 * DEVMEM_PAGE_NBYTES, 0, -EINVAL},
+			{mem.region, 4096, UINT64_MAX, 0, -EINVAL},
+			{far.region, 0, 4096, 0, -ERANGE},
+		};
+
+		for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+			err = devmem_raw(&conn, UPCIE_IPC_OP_DEVICE_MEM_EXPORT, cases[i].region,
+					 cases[i].offset, cases[i].nbytes, cases[i].flags);
+			if (err != cases[i].err) {
+				printf("# FAILED: case %zu; err(%d) not %d\n", i, err,
+				       cases[i].err);
+				goto out;
+			}
+		}
+	}
+	dm->export_err = -EACCES;
+	err = upcie_ipc_conn_device_mem_export(&conn, mem.region, 0, 4096, &fd);
+	dm->export_err = 0;
+	if ((err != -EACCES) || (fd != -1)) {
+		printf("# FAILED: an export the domain refuses; err(%d)\n", err);
+		goto out;
+	}
+	dm->export_err = 1;
+	err = upcie_ipc_conn_device_mem_export(&conn, mem.region, 0, 4096, &fd);
+	dm->export_err = 0;
+	if (err != -EIO) {
+		printf("# FAILED: a positive error of device_mem_export; err(%d)\n", err);
+		goto out;
+	}
+	dm->export_nofd = 1;
+	err = upcie_ipc_conn_device_mem_export(&conn, mem.region, 0, 4096, &fd);
+	dm->export_nofd = 0;
+	if (err != -EIO) {
+		printf("# FAILED: device_mem_export without a descriptor; err(%d)\n", err);
+		goto out;
+	}
+	if (dm->srv.conns[0].maps[mem.region & UINT32_MAX].exported) {
+		printf("# FAILED: a failed export marks the allocation\n");
+		goto out;
+	}
+	dm->srv.conns[0].fds_max = 0;
+	err = upcie_ipc_conn_device_mem_export(&conn, mem.region, 0, 4096, &fd);
+	dm->srv.conns[0].fds_max = conn.fds_max;
+	if ((err != -EMSGSIZE) || dm->srv.conns[0].maps[mem.region & UINT32_MAX].exported) {
+		printf("# FAILED: an export to a client that takes no descriptor; err(%d)\n", err);
+		goto out;
+	}
+
+	nfds_open = fds_open();
+	ex = (struct upcie_ipc_device_mem_export){
+		.hdr = {.op = UPCIE_IPC_OP_DEVICE_MEM_EXPORT, .nbytes = sizeof(ex)},
+		.region = mem.region,
+		.offset = 4096,
+		.nbytes = 4096,
+		._rsvd = 0xff,
+	};
+	err = upcie_ipc_conn_request(&conn, &ex.hdr, sizeof(ex), NULL, 0, &fd, &nfds);
+	if (err || (nfds != 1) || ex._rsvd || fstat(fd, &st) || (st.st_size != 4096)) {
+		printf("# FAILED: DEVICE_MEM_EXPORT; err(%d) nfds(%u) _rsvd(0x%x)\n", err, nfds,
+		       ex._rsvd);
+		goto out;
+	}
+	close(fd);
+	fd = -1;
+	if (fds_open() != nfds_open) {
+		printf("# FAILED: the server kept the exported descriptor\n");
+		goto out;
+	}
+	if (upcie_ipc_conn_device_mem_export(&conn, kept.region, 0, 4096, &fd)) {
+		printf("# FAILED: export the memory the release frees\n");
+		goto out;
+	}
+	close(fd);
+	fd = -1;
+	dm->export_err = -EACCES;
+	err = upcie_ipc_conn_device_mem_export(&conn, kept.region, 0, 4096, &fd);
+	dm->export_err = 0;
+	if (err != -EACCES) {
+		printf("# FAILED: a refused export after an export; err(%d)\n", err);
+		goto out;
+	}
+	dm->export_nofd = 1;
+	err = upcie_ipc_conn_device_mem_export(&conn, kept.region, 0, 4096, &fd);
+	dm->export_nofd = 0;
+	if (err != -EIO) {
+		printf("# FAILED: an export without a descriptor after an export; err(%d)\n", err);
+		goto out;
+	}
+
+	err = upcie_ipc_conn_device_mem_free(&conn, mem.region);
+	if (err || (dm->nfrees != 1) || (dm->nfrees_exported != 1) || (dm->charged != 9)) {
+		printf("# FAILED: the free of exported memory; err(%d) nfrees(%u/%u) "
+		       "charged(%u)\n",
+		       err, dm->nfrees_exported, dm->nfrees, dm->charged);
+		goto out;
+	}
+	upcie_server_disconnect_local(&dm->srv, &conn);
+	// far goes back to the domain, kept stays out with mem
+	if ((dm->nfrees != 3) || (dm->nfrees_exported != 2) || (dm->charged != 8) ||
+	    (dm->used != 0xff)) {
+		printf("# FAILED: the release; nfrees(%u/%u) charged(%u) used(0x%x)\n",
+		       dm->nfrees_exported, dm->nfrees, dm->charged, dm->used);
+		upcie_server_term(&dm->srv);
+		return -1;
+	}
+	upcie_server_term(&dm->srv);
+	return 0;
+out:
+	if (fd >= 0) {
+		close(fd);
+	}
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * DETACH waits for the client's device memory of the device; of a failed
+ * device the memory is neither allocated nor exported, and is freed. An export
+ * fails by the allocation's device, whatever device the command's dev_index
+ * names
+ */
+static int
+test_device_memory_of_a_failed_device(void)
+{
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem, other, on1;
+	struct upcie_ipc_conn conn;
+	int fd = -1, heap_fd, aspace_fd, err, ret = -1;
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	if (upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem) ||
+	    upcie_ipc_conn_attach(&conn, 1, &dm->attach, &heap_fd, &aspace_fd) ||
+	    upcie_ipc_conn_device_mem_alloc(&conn, 1, 4096, 0, &on1)) {
+		printf("# FAILED: allocate on device 0 and on device 1\n");
+		goto out;
+	}
+	err = upcie_ipc_conn_detach(&conn, 0);
+	if (err != -EBUSY) {
+		printf("# FAILED: DETACH with device memory; err(%d)\n", err);
+		goto out;
+	}
+	if (upcie_server_dev_fail(&dm->srv, 0)) {
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &other);
+	if (err != -EIO) {
+		printf("# FAILED: DEVICE_MEM_ALLOC of a failed device; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_export(&conn, mem.region, 0, 4096, &fd);
+	if (err != -EIO) {
+		printf("# FAILED: DEVICE_MEM_EXPORT of a failed device; err(%d)\n", err);
+		goto out;
+	}
+	{
+		const struct {
+			uint64_t region;
+			uint32_t dev_index;
+			int err;
+		} cases[] = {
+			{mem.region, 1, -EIO},
+			{mem.region, 63, -EIO},
+			{on1.region, 0, 0},
+			{on1.region, 63, 0},
+		};
+
+		for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+			err = devmem_export_naming(&conn, cases[i].region, cases[i].dev_index);
+			if (err != cases[i].err) {
+				printf("# FAILED: export case %zu; err(%d) not %d\n", i, err,
+				       cases[i].err);
+				goto out;
+			}
+		}
+	}
+	err = upcie_ipc_conn_device_mem_free(&conn, mem.region);
+	if (err || (dm->nfrees != 1)) {
+		printf("# FAILED: DEVICE_MEM_FREE of a failed device; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_detach(&conn, 0);
+	if (err) {
+		printf("# FAILED: DETACH once the memory is freed; err(%d)\n", err);
+		goto out;
+	}
+	ret = 0;
+out:
+	if (fd >= 0) {
+		close(fd);
+	}
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * An allocation the base cannot keep goes back to the domain: one past the
+ * client's regions, one at the address of another allocation, one shorter
+ * than asked, one off the alignment asked, and one past the end of the
+ * address space
+ */
+static int
+test_device_memory_the_base_cannot_keep(void)
+{
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem;
+	struct upcie_ipc_conn conn;
+	int heap_fd, aspace_fd, err, ret = -1;
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	if (upcie_ipc_conn_attach(&conn, 1, &dm->attach, &heap_fd, &aspace_fd)) {
+		printf("# FAILED: attach to device 1\n");
+		goto out;
+	}
+	dm->srv.conns[0].nmaps = 1;
+	if (upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem)) {
+		printf("# FAILED: allocate the one region\n");
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 1, 1024, 0, &mem);
+	if ((err != -ENOSPC) || (dm->nfrees != 1) || (dm->used != 0x1) || (dm->free_dev != 1) ||
+	    (dm->free_client != dm->srv.conns[0].id) ||
+	    (dm->free_iova != DEVMEM_BASE + DEVMEM_PAGE_NBYTES) ||
+	    (dm->free_nbytes != DEVMEM_PAGE_NBYTES) || !dm->free_device_mem) {
+		printf("# FAILED: past the client's regions; err(%d) nfrees(%u) used(0x%x) "
+		       "dev(%u) iova(0x%" PRIx64 ")\n",
+		       err, dm->nfrees, dm->used, dm->free_dev, dm->free_iova);
+		goto out;
+	}
+	dm->srv.conns[0].nmaps = dm->srv.maps_max;
+
+	// Page 1 reported over the last byte of page 0, and over the first
+	for (int i = 0; i < 2; ++i) {
+		dm->skew = 0 - (uint64_t)(i ? 2 * DEVMEM_PAGE_NBYTES - 1 : 1);
+		err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem);
+		dm->skew = 0;
+		if ((err != -EIO) || (dm->nfrees != 2 + (uint32_t)i) || (dm->used != 0x1)) {
+			printf("# FAILED: over %s byte of another allocation; err(%d)\n",
+			       i ? "the first" : "the last", err);
+			goto out;
+		}
+	}
+	dm->short_by = 1;
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem);
+	dm->short_by = 0;
+	if ((err != -EIO) || (dm->nfrees != 4) || (dm->used != 0x1)) {
+		printf("# FAILED: shorter than asked; err(%d) used(0x%x)\n", err, dm->used);
+		goto out;
+	}
+	dm->skew = 512;
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 1024, 4096, &mem);
+	dm->skew = 0;
+	if ((err != -EIO) || (dm->nfrees != 5) || (dm->used != 0x1)) {
+		printf("# FAILED: off the alignment asked; err(%d) used(0x%x)\n", err, dm->used);
+		goto out;
+	}
+	// Page 1 is the first free one
+	dm->skew = UINT64_MAX - 1023 - (DEVMEM_BASE + DEVMEM_PAGE_NBYTES);
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem);
+	dm->skew = 0;
+	if ((err != -EIO) || (dm->nfrees != 6) || (dm->used != 0x1)) {
+		printf("# FAILED: past the end of the address space; err(%d) used(0x%x)\n", err,
+		       dm->used);
+		goto out;
+	}
+	// An allocation that ends at UINT64_MAX does not wrap
+	dm->skew = UINT64_MAX - DEVMEM_PAGE_NBYTES - (DEVMEM_BASE + DEVMEM_PAGE_NBYTES);
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem);
+	dm->skew = 0;
+	if (err || (mem.address != UINT64_MAX - DEVMEM_PAGE_NBYTES) ||
+	    upcie_ipc_conn_device_mem_free(&conn, mem.region) || (dm->nfrees != 7)) {
+		printf("# FAILED: up to the end of the address space; err(%d)\n", err);
+		goto out;
+	}
+	upcie_server_disconnect_local(&dm->srv, &conn);
+	// The release frees the one allocation the base kept, and no other again
+	if ((dm->nfrees != 8) || dm->used || dm->charged) {
+		printf("# FAILED: the release; nfrees(%u) used(0x%x) charged(%u)\n", dm->nfrees,
+		       dm->used, dm->charged);
+		upcie_server_term(&dm->srv);
+		return -1;
+	}
+	upcie_server_term(&dm->srv);
+	return 0;
+out:
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * An allocation reported over a region of another client goes back to the
+ * domain, as does one whose allocated length, but not the length asked, lies
+ * over another allocation; the base frees it on the device it was made for
+ */
+static int
+test_device_memory_overlaps_another_client_s_region(void)
+{
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem, theirs;
+	struct upcie_ipc_conn conn, other;
+	int heap_fd, aspace_fd, other_open = 0, err, ret = -1;
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	if (upcie_server_connect_local(&dm->srv, &other, 0)) {
+		printf("# FAILED: connect another client\n");
+		goto out;
+	}
+	other_open = 1;
+	if (upcie_ipc_conn_attach(&other, 0, &dm->attach, &heap_fd, &aspace_fd) ||
+	    upcie_ipc_conn_attach(&conn, 1, &dm->attach, &heap_fd, &aspace_fd) ||
+	    upcie_ipc_conn_device_mem_alloc(&other, 0, 4096, 0, &theirs)) {
+		printf("# FAILED: the other client allocates page 0\n");
+		goto out;
+	}
+	// Page 1 reported over the last byte of page 0
+	dm->skew = 0 - (uint64_t)1;
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem);
+	dm->skew = 0;
+	if ((err != -EIO) || (dm->nfrees != 1) || (dm->used != 0x1)) {
+		printf("# FAILED: over another client's allocation; err(%d)\n", err);
+		goto out;
+	}
+	// Page 1 reported 1024 bytes before page 0, for 1024 bytes asked
+	dm->skew = 0 - (uint64_t)(DEVMEM_PAGE_NBYTES + 1024);
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 1, 1024, 0, &mem);
+	dm->skew = 0;
+	if ((err != -EIO) || (dm->nfrees != 2) || (dm->used != 0x1) || (dm->free_dev != 1)) {
+		printf("# FAILED: over another allocation past the length asked; err(%d) "
+		       "dev(%u)\n",
+		       err, dm->free_dev);
+		goto out;
+	}
+	ret = 0;
+out:
+	if (other_open) {
+		upcie_server_disconnect_local(&dm->srv, &other);
+	}
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * A server without device memory answers EOPNOTSUPP, as does one without an
+ * export to DEVICE_MEM_EXPORT; a mediated client learns the device's address
+ * only in an address space of the device's own
+ */
+static int
+test_device_memory_where_the_server_has_none(void)
+{
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem;
+	struct upcie_ipc_conn conn;
+	int fd = -1, err, ret = -1;
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	if (upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem)) {
+		printf("# FAILED: allocate\n");
+		goto out;
+	}
+	dm->srv.domain.device_mem_export = NULL;
+	err = upcie_ipc_conn_device_mem_export(&conn, mem.region, 0, 4096, &fd);
+	if (err != -EOPNOTSUPP) {
+		printf("# FAILED: DEVICE_MEM_EXPORT without an export; err(%d)\n", err);
+		goto out;
+	}
+	dm->srv.domain.device_mem_free = NULL;
+	for (uint16_t op = UPCIE_IPC_OP_DEVICE_MEM_ALLOC; op <= UPCIE_IPC_OP_DEVICE_MEM_EXPORT;
+	     ++op) {
+		err = devmem_raw(&conn, op, mem.region, 0, 4096, 0);
+		if (err != -EOPNOTSUPP) {
+			printf("# FAILED: op(%u) without device_mem_free; err(%d)\n", op, err);
+			goto out;
+		}
+	}
+	dm->srv.domain.device_mem_free = devmem_free;
+	dm->srv.domain.device_mem_export = devmem_export;
+	dm->srv.domain.device_mem_alloc = NULL;
+	for (uint16_t op = UPCIE_IPC_OP_DEVICE_MEM_ALLOC; op <= UPCIE_IPC_OP_DEVICE_MEM_EXPORT;
+	     ++op) {
+		err = devmem_raw(&conn, op, mem.region, 0, 4096, 0);
+		if (err != -EOPNOTSUPP) {
+			printf("# FAILED: op(%u) without device_mem_alloc; err(%d)\n", op, err);
+			goto out;
+		}
+	}
+	devmem_close(dm, &conn);
+	if (dm->nfrees != 1) {
+		printf("# FAILED: the release freed %u allocations\n", dm->nfrees);
+		return -1;
+	}
+
+	for (int i = 0; i < 2; ++i) {
+		const uint8_t kind = i ? UPCIE_IPC_ASPACE_KIND_DEVICE : UPCIE_IPC_ASPACE_KIND_NONE;
+
+		if (devmem_open(dm, &conn, 1, kind, 1)) {
+			return -1;
+		}
+		err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem);
+		devmem_close(dm, &conn);
+		if (err || (dm->attach.arrangement != UPCIE_IPC_ARRANGEMENT_MEDIATED) ||
+		    (mem.address != ((kind == UPCIE_IPC_ASPACE_KIND_DEVICE) ? DEVMEM_BASE : 0))) {
+			printf("# FAILED: a mediated client in kind(%u); err(%d) "
+			       "address(0x%" PRIx64 ")\n",
+			       kind, err, mem.address);
+			return -1;
+		}
+	}
+
+	return 0;
+out:
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * DETACH waits for the client's device memory of that device only: a region
+ * of the domain's on the device and memory of another device let it end
+ */
+static int
+test_device_memory_holds_only_its_device(void)
+{
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem;
+	struct upcie_ipc_conn conn;
+	uint64_t entered = 0;
+	int heap_fd, aspace_fd, err, ret = -1;
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	dm->srv.domain.detach = devmem_detach;
+	if (upcie_ipc_conn_attach(&conn, 1, &dm->attach, &heap_fd, &aspace_fd) ||
+	    upcie_ipc_conn_device_mem_alloc(&conn, 1, 4096, 0, &mem) ||
+	    upcie_server_region_enter(&dm->srv, &dm->srv.conns[0], 0, 0x1000, 4096,
+				      UPCIE_IPC_DMA_MAP_NO_DESC, UPCIE_IPC_DMA_MAP_FLAG_READ,
+				      &entered)) {
+		printf("# FAILED: attach to device 1, allocate on it, and enter a region\n");
+		goto out;
+	}
+	err = upcie_ipc_conn_detach(&conn, 0);
+	if (err || (dm->ndetaches != 1)) {
+		printf("# FAILED: DETACH of device 0; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_detach(&conn, 1);
+	if ((err != -EBUSY) || (dm->ndetaches != 1)) {
+		printf("# FAILED: DETACH of device 1, which holds the memory; err(%d) "
+		       "detaches(%u)\n",
+		       err, dm->ndetaches);
+		goto out;
+	}
+	if (upcie_ipc_conn_device_mem_free(&conn, mem.region) || upcie_ipc_conn_detach(&conn, 1) ||
+	    (dm->ndetaches != 2)) {
+		printf("# FAILED: free, then DETACH of device 1\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * A command of a device memory operation shorter than the operation's
+ * structure fails with EINVAL, and an observer may send none of them
+ */
+static int
+test_device_memory_commands_are_checked(void)
+{
+	static const struct {
+		uint16_t op;
+		uint32_t nbytes;
+	} cases[] = {
+		{UPCIE_IPC_OP_DEVICE_MEM_ALLOC, 32},  {UPCIE_IPC_OP_DEVICE_MEM_ALLOC, 71},
+		{UPCIE_IPC_OP_DEVICE_MEM_FREE, 32},   {UPCIE_IPC_OP_DEVICE_MEM_FREE, 71},
+		{UPCIE_IPC_OP_DEVICE_MEM_EXPORT, 32}, {UPCIE_IPC_OP_DEVICE_MEM_EXPORT, 63},
+	};
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem;
+	struct upcie_ipc_conn conn, observer = {.sock = -1};
+	int err, ret = -1;
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	if (upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem)) {
+		printf("# FAILED: allocate\n");
+		goto out;
+	}
+	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+		union {
+			uint8_t buf[256];
+			struct upcie_ipc_device_mem mem;
+			struct upcie_ipc_device_mem_export ex;
+		} msg;
+
+		// Commands that would succeed whole, cut short
+		memset(&msg, 0, sizeof(msg));
+		if (cases[i].op == UPCIE_IPC_OP_DEVICE_MEM_EXPORT) {
+			msg.ex.region = mem.region;
+			msg.ex.nbytes = 4096;
+		} else {
+			msg.mem.region = mem.region;
+			msg.mem.nbytes = 4096;
+		}
+		msg.mem.hdr.op = cases[i].op;
+		msg.mem.hdr.nbytes = cases[i].nbytes;
+		err = upcie_ipc_conn_request(&conn, &msg.mem.hdr, sizeof(msg), NULL, 0, NULL,
+					     NULL);
+		if (err != -EINVAL) {
+			printf("# FAILED: op(%u) of %u bytes; err(%d)\n", cases[i].op,
+			       cases[i].nbytes, err);
+			goto out;
+		}
+	}
+
+	err = upcie_server_connect_local(&dm->srv, &observer, UPCIE_IPC_VERSION_FLAG_OBSERVER);
+	if (err) {
+		printf("# FAILED: connect an observer; err(%d)\n", err);
+		goto out;
+	}
+	for (uint16_t op = UPCIE_IPC_OP_DEVICE_MEM_ALLOC; op <= UPCIE_IPC_OP_DEVICE_MEM_EXPORT;
+	     ++op) {
+		err = devmem_raw(&observer, op, mem.region, 0, 4096, 0);
+		if (err != -EPERM) {
+			printf("# FAILED: op(%u) of an observer; err(%d)\n", op, err);
+			goto out;
+		}
+	}
+	ret = 0;
+out:
+	if (observer.sock >= 0) {
+		upcie_server_disconnect_local(&dm->srv, &observer);
+	}
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * Device memory lands in the address space of the client's attachment, which
+ * the domain may put in another address space than the device's: the status
+ * lists the allocation there, a mediated client learns the address, as of an
+ * address space of the device, and a region at that address in the device's
+ * address space does not overlap it
+ */
+static int
+test_device_memory_lands_in_the_attachment_s_address_space(void)
+{
+	struct devmem *dm = &g_devmem;
+	uint8_t buf[4096] __attribute__((aligned(8)));
+	struct upcie_ipc_status_map entry;
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn conn, observer;
+	struct upcie_ipc_device_mem mem;
+	uint64_t entered = 0;
+	int heap_fd, aspace_fd, observer_open = 0, err, ret = -1;
+
+	if (devmem_open(dm, &conn, 0, 0, 1)) {
+		return -1;
+	}
+	if (upcie_server_aspace_add(&dm->srv, UPCIE_IPC_ASPACE_KIND_DEVICE,
+				    UPCIE_IPC_IOVA_POLICY_ALLOC, 0, 0, &dm->own_aspace) ||
+	    (dm->own_aspace == dm->srv.devs[0].status.aspace)) {
+		printf("# FAILED: add an address space of the device\n");
+		goto out;
+	}
+	dm->srv.domain.attach = devmem_attach_own;
+	err = upcie_ipc_conn_attach(&conn, 0, &dm->attach, &heap_fd, &aspace_fd);
+	if (err || (dm->attach.aspace != dm->own_aspace)) {
+		printf("# FAILED: attach in the domain's address space; err(%d) aspace(%u)\n", err,
+		       dm->attach.aspace);
+		goto out;
+	}
+	if (upcie_server_region_enter(&dm->srv, &dm->srv.conns[0], dm->srv.devs[0].status.aspace,
+				      DEVMEM_BASE, 4096, UPCIE_IPC_DMA_MAP_NO_DESC,
+				      UPCIE_IPC_DMA_MAP_FLAG_READ, &entered)) {
+		printf("# FAILED: enter a region in the device's address space\n");
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem);
+	if (err || (mem.address != DEVMEM_BASE) ||
+	    upcie_server_region_remove(&dm->srv.conns[0], entered)) {
+		printf("# FAILED: DEVICE_MEM_ALLOC; err(%d) address(0x%" PRIx64 ")\n", err,
+		       mem.address);
+		goto out;
+	}
+	// The server answers STATUS of a mediated client with EPERM, so an observer reads it
+	dm->srv.admit = NULL;
+	if (upcie_server_connect_local(&dm->srv, &observer, UPCIE_IPC_VERSION_FLAG_OBSERVER)) {
+		printf("# FAILED: connect an observer\n");
+		goto out;
+	}
+	observer_open = 1;
+	status = conn_status(&observer, buf, sizeof(buf));
+	if (!status || (status->nmaps != 1) ||
+	    upcie_ipc_status_entry_copy(status, UPCIE_IPC_STATUS_PART_MAP, 0, &entry,
+					sizeof(entry)) ||
+	    (entry.aspace != dm->own_aspace)) {
+		printf("# FAILED: the status lists the allocation in another address space\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	if (observer_open) {
+		upcie_server_disconnect_local(&dm->srv, &observer);
+	}
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * Check that the allocation mem is still listed at its address, and is
+ * exported by its region handle
+ */
+static int
+devmem_outlived(struct devmem *dm, struct upcie_ipc_conn *conn,
+		const struct upcie_ipc_device_mem *mem)
+{
+	uint8_t buf[4096] __attribute__((aligned(8)));
+	struct upcie_ipc_status_map entry;
+	struct upcie_ipc_status *status;
+	int fd = -1, err;
+
+	status = conn_status(conn, buf, sizeof(buf));
+	if (!status || (status->nmaps != 1) ||
+	    upcie_ipc_status_entry_copy(status, UPCIE_IPC_STATUS_PART_MAP, 0, &entry,
+					sizeof(entry)) ||
+	    (entry.kind != UPCIE_IPC_MAP_KIND_DOMAIN) || (entry.iova != mem->address) ||
+	    (entry.nbytes != mem->nbytes)) {
+		printf("# FAILED: the status after the reset\n");
+		return -1;
+	}
+	err = upcie_ipc_conn_device_mem_export(conn, mem->region, 0, mem->nbytes, &fd);
+	if (fd >= 0) {
+		close(fd);
+	}
+	if (err || (dm->srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		printf("# FAILED: DEVICE_MEM_EXPORT after the reset; err(%d)\n", err);
+		return -1;
+	}
+
+	return 0;
+}
+
+/**
+ * Device memory outlives a reset of its device, by the client attached to the
+ * device and, once the device failed, by another client: the region handle,
+ * the address and the status entry stay, the memory is exported and freed as
+ * before, and memory exported before a reset is freed as exported
+ */
+static int
+test_device_memory_outlives_a_reset(void)
+{
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem, before;
+	struct upcie_ipc_conn conn, other;
+	int fd = -1, other_open = 0, err, ret = -1;
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	dm->srv.domain.reset = devmem_reset;
+	if (upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem) ||
+	    upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &before) ||
+	    upcie_ipc_conn_device_mem_export(&conn, before.region, 0, 4096, &fd)) {
+		printf("# FAILED: allocate twice, and export one\n");
+		goto out;
+	}
+	close(fd);
+	err = upcie_ipc_conn_device_reset(&conn, 0);
+	if (err || (dm->nresets != 1)) {
+		printf("# FAILED: DEVICE_RESET by the attached client; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_free(&conn, before.region);
+	if (err || (dm->nfrees != 1) || (dm->nfrees_exported != 1)) {
+		printf("# FAILED: the free of memory exported before the reset; err(%d) "
+		       "nfrees(%u/%u)\n",
+		       err, dm->nfrees_exported, dm->nfrees);
+		goto out;
+	}
+	if (devmem_outlived(dm, &conn, &mem)) {
+		goto out;
+	}
+
+	if (upcie_server_dev_fail(&dm->srv, 0) ||
+	    upcie_server_connect_local(&dm->srv, &other, 0)) {
+		printf("# FAILED: fail the device and connect another client\n");
+		goto out;
+	}
+	other_open = 1;
+	err = upcie_ipc_conn_device_reset(&other, 0);
+	if (err || (dm->nresets != 2)) {
+		printf("# FAILED: DEVICE_RESET of the failed device by another client; err(%d)\n",
+		       err);
+		goto out;
+	}
+	if (devmem_outlived(dm, &conn, &mem)) {
+		goto out;
+	}
+
+	err = upcie_ipc_conn_device_mem_free(&conn, mem.region);
+	if (err || (dm->nfrees != 2) || (dm->free_iova != mem.address)) {
+		printf("# FAILED: DEVICE_MEM_FREE after the resets; err(%d)\n", err);
+		goto out;
+	}
+	ret = 0;
+out:
+	if (other_open) {
+		upcie_server_disconnect_local(&dm->srv, &other);
+	}
+	devmem_close(dm, &conn);
+	return ret;
+}
+
+/**
+ * The release frees device memory after the domain's release, and only where
+ * the devices no longer reach it: a client whose release failed and whose
+ * devices could not be stopped keeps its memory, and memory that the domain
+ * still holds is freed once, and not again when the client is reclaimed
+ */
+static int
+test_device_memory_at_the_release(void)
+{
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem, other;
+	struct upcie_server_map *held = NULL;
+	struct upcie_ipc_conn conn;
+	uint64_t iova = 0;
+	uint32_t used;
+	int fd = -1, reclaimed;
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	// Bus Master Enable cannot be cleared either
+	dm->srv.pci_sysfs = "/nonexistent/upcie-test-sysfs";
+	dm->srv.domain.release = devmem_release;
+	dm->srv.domain.stop = devmem_stop;
+	dm->release_err = -EIO;
+	dm->stop_err = -EIO;
+	if (upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem) ||
+	    upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &other) ||
+	    upcie_ipc_conn_device_mem_export(&conn, mem.region, 0, 4096, &fd)) {
+		printf("# FAILED: allocate twice, and export one\n");
+		devmem_close(dm, &conn);
+		return -1;
+	}
+	close(fd);
+	used = dm->used;
+	upcie_server_disconnect_local(&dm->srv, &conn);
+	if ((dm->nreleases != 1) || dm->nfrees_at_release || dm->nfrees || (dm->used != used)) {
+		printf("# FAILED: a release whose devices could not be stopped; nfrees(%u) "
+		       "used(0x%x)\n",
+		       dm->nfrees, dm->used);
+		upcie_server_term(&dm->srv);
+		return -1;
+	}
+	upcie_server_term(&dm->srv);
+
+	if (devmem_open(dm, &conn, 1, 0, 0)) {
+		return -1;
+	}
+	dm->srv.domain.release = devmem_release;
+	dm->srv.domain.stop = devmem_stop;
+	if (upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem) ||
+	    upcie_server_region_get(
+		    &dm->srv.conns[0],
+		    &(struct upcie_ipc_ring_buf){.region = mem.region, .nbytes = 4096},
+		    UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held)) {
+		printf("# FAILED: allocate, and hold the allocation\n");
+		devmem_close(dm, &conn);
+		return -1;
+	}
+	upcie_server_disconnect_local(&dm->srv, &conn);
+	if ((dm->nreleases != 1) || dm->nfrees_at_release || (dm->nfrees != dm->nallocs)) {
+		printf("# FAILED: the release of held memory; nfrees(%u)\n", dm->nfrees);
+		upcie_server_region_put(held);
+		upcie_server_term(&dm->srv);
+		return -1;
+	}
+	upcie_server_region_put(held);
+	reclaimed = upcie_server_reclaim(&dm->srv);
+	if ((reclaimed != 1) || (dm->nfrees != dm->nallocs)) {
+		printf("# FAILED: the reclaim; reclaimed(%d) nfrees(%u)\n", reclaimed, dm->nfrees);
+		upcie_server_term(&dm->srv);
+		return -1;
+	}
+	upcie_server_term(&dm->srv);
+
+	return 0;
+}
+
+/**
+ * An allocation of device memory reaches a device only through an attachment
+ * in the allocation's address space: device 0 in an address space of its own
+ * reaches none of device 1's, and two devices in one address space reach each
+ * other's
+ */
+static int
+test_device_memory_reaches_only_its_address_space(void)
+{
+	struct devmem *dm = &g_devmem;
+	struct upcie_ipc_device_mem mem[2];
+	struct upcie_server_map *held;
+	struct upcie_ipc_conn conn;
+	uint64_t iova;
+	int heap_fd, aspace_fd;
+
+	for (int shared = 0; shared < 2; ++shared) {
+		const int want = shared ? 0 : -EXDEV;
+
+		if (devmem_open(dm, &conn, 1, shared ? 0 : UPCIE_IPC_ASPACE_KIND_DEVICE, 0)) {
+			return -1;
+		}
+		if (upcie_ipc_conn_attach(&conn, 1, &dm->attach, &heap_fd, &aspace_fd) ||
+		    upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem[0]) ||
+		    upcie_ipc_conn_device_mem_alloc(&conn, 1, 4096, 0, &mem[1])) {
+			printf("# FAILED: attach to device 1, and allocate on both\n");
+			devmem_close(dm, &conn);
+			return -1;
+		}
+		for (uint32_t on = 0; on < 2; ++on) {
+			for (uint32_t d = 0; d < 2; ++d) {
+				const struct upcie_ipc_ring_buf buf = {.region = mem[on].region,
+								       .nbytes = 4096};
+				int err = upcie_server_region_get_dev(
+					&dm->srv, &dm->srv.conns[0], d, &buf,
+					UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held);
+
+				if (!err) {
+					upcie_server_region_put(held);
+				}
+				if (err != ((on == d) ? 0 : want)) {
+					printf("# FAILED: shared(%d) memory of device %u for "
+					       "device %u; err(%d)\n",
+					       shared, on, d, err);
+					devmem_close(dm, &conn);
+					return -1;
+				}
+			}
+		}
+		devmem_close(dm, &conn);
+	}
+
+	return 0;
+}
+
 int
 main(void)
 {
@@ -3817,6 +5251,23 @@ main(void)
 		{"malformed_commands_end_the_connection",
 		 test_malformed_commands_end_the_connection},
 		{"status_says_when_maps_are_cut", test_status_says_when_maps_are_cut},
+		{"device_memory_is_allocated", test_device_memory_is_allocated},
+		{"device_memory_is_freed", test_device_memory_is_freed},
+		{"device_memory_is_exported", test_device_memory_is_exported},
+		{"device_memory_of_a_failed_device", test_device_memory_of_a_failed_device},
+		{"device_memory_the_base_cannot_keep", test_device_memory_the_base_cannot_keep},
+		{"device_memory_overlaps_another_client_s_region",
+		 test_device_memory_overlaps_another_client_s_region},
+		{"device_memory_where_the_server_has_none",
+		 test_device_memory_where_the_server_has_none},
+		{"device_memory_holds_only_its_device", test_device_memory_holds_only_its_device},
+		{"device_memory_commands_are_checked", test_device_memory_commands_are_checked},
+		{"device_memory_lands_in_the_attachment_s_address_space",
+		 test_device_memory_lands_in_the_attachment_s_address_space},
+		{"device_memory_outlives_a_reset", test_device_memory_outlives_a_reset},
+		{"device_memory_at_the_release", test_device_memory_at_the_release},
+		{"device_memory_reaches_only_its_address_space",
+		 test_device_memory_reaches_only_its_address_space},
 	};
 	char dir[] = "/tmp/upcie-test-server-XXXXXX";
 	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};

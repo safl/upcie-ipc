@@ -228,8 +228,9 @@ as section 5 says for a message that is not a command. A client that receives
 a malformed message MUST fail the request the client waits for with `EPROTO`.
 
 The successful reply to `UPCIE_IPC_OP_DEVICE_RESET`, `UPCIE_IPC_OP_DETACH`,
-`UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_HEAP_FREE` and
-`UPCIE_IPC_OP_CHANNEL_DESTROY` is the header alone. The successful reply to
+`UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_HEAP_FREE`,
+`UPCIE_IPC_OP_CHANNEL_DESTROY` and `UPCIE_IPC_OP_DEVICE_MEM_FREE` is the
+header alone. The successful reply to
 `UPCIE_IPC_OP_STATUS` and `UPCIE_IPC_OP_DOMAIN` is as long as its content. The
 successful reply to `UPCIE_IPC_OP_DEVICE_GET_INFO` and
 `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO` is the operation's structure and the
@@ -303,8 +304,9 @@ arrangement and the IOVA policy. A server MUST answer
 `UPCIE_IPC_OP_ATTACH` that succeeds, and
 `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`,
 `UPCIE_IPC_OP_DEVICE_RESET`, `UPCIE_IPC_OP_DMA_MAP`,
-`UPCIE_IPC_OP_MAP_REPORT`, `UPCIE_IPC_OP_CHANNEL_CREATE` and
-`UPCIE_IPC_OP_DETACH` with `EPERM` for a device the client is not attached to,
+`UPCIE_IPC_OP_MAP_REPORT`, `UPCIE_IPC_OP_CHANNEL_CREATE`,
+`UPCIE_IPC_OP_DEVICE_MEM_ALLOC` and `UPCIE_IPC_OP_DETACH` with `EPERM` for a
+device the client is not attached to,
 except `UPCIE_IPC_OP_DEVICE_RESET` of a device marked
 `UPCIE_IPC_DEV_FLAG_FAILED`, as the section on `UPCIE_IPC_OP_DEVICE_RESET`
 says. The client stays attached until `UPCIE_IPC_OP_DETACH` for the
@@ -327,14 +329,18 @@ client, and lets go of the regions that the failed requests held, as section
 the status, and MUST send every connected client an
 `UPCIE_IPC_OP_DEVICE_EVENT` notice with `UPCIE_IPC_DEVICE_EVENT_REMOVED`. From
 then on the server MUST answer every operation that names the device with
-`ENODEV`, except `UPCIE_IPC_OP_DETACH` and `UPCIE_IPC_OP_CHANNEL_DESTROY`.
+`ENODEV`, except `UPCIE_IPC_OP_DETACH` and `UPCIE_IPC_OP_CHANNEL_DESTROY`, and
+MUST answer `UPCIE_IPC_OP_DEVICE_MEM_EXPORT` of the device's memory with
+`ENODEV`. The server MUST serve `UPCIE_IPC_OP_DEVICE_MEM_FREE` of the device's
+memory.
 
 A removed device's index is free once no client is attached to the removed
 device and no client holds a mapping made with a command that named the
 removed device. Until then, the server MUST NOT give the index to another
 device, so that an index never names two devices to one client. A client
-attached to a removed device destroys the client's channels on that device and
-detaches from the device, or closes the connection.
+attached to a removed device destroys the client's channels on that device,
+frees the client's memory of that device and detaches from the device, or
+closes the connection.
 
 ### Devices that fail
 
@@ -394,8 +400,8 @@ the connection, unless the section on the operation says that the server does.
 |---|---|---|
 | `EPROTO` | yes | the message is not a command, the command comes before `VERSION`, or a `VERSION` comes after it |
 | `EINVAL` | no | the command is shorter than its operation's structure |
-| `ENODEV` | no | `DEVICE_GET_INFO`, `DEVICE_GET_REGION_INFO`, `DEVICE_REGION_EXPORT`, `DEVICE_RESET`, `ATTACH`, `DETACH`, `DMA_MAP`, `MAP_REPORT`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names no device with `dev_index`; for each of these but `DETACH`, also when `dev_index` names a device marked `UPCIE_IPC_DEV_FLAG_REMOVED` |
-| `EIO` | no | `DEVICE_GET_REGION_INFO`, `DEVICE_REGION_EXPORT`, `ATTACH`, `DMA_MAP`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names a device marked `UPCIE_IPC_DEV_FLAG_FAILED`, as section 10 says |
+| `ENODEV` | no | `DEVICE_GET_INFO`, `DEVICE_GET_REGION_INFO`, `DEVICE_REGION_EXPORT`, `DEVICE_RESET`, `ATTACH`, `DETACH`, `DMA_MAP`, `MAP_REPORT`, `CHANNEL_CREATE`, `DEVICE_MEM_ALLOC`, or a `DOMAIN` command that acts on a device, names no device with `dev_index`; for each of these but `DETACH`, also when `dev_index` names a device marked `UPCIE_IPC_DEV_FLAG_REMOVED`; and `DEVICE_MEM_EXPORT` names memory of a device marked `UPCIE_IPC_DEV_FLAG_REMOVED` |
+| `EIO` | no | `DEVICE_GET_REGION_INFO`, `DEVICE_REGION_EXPORT`, `ATTACH`, `DMA_MAP`, `CHANNEL_CREATE`, `DEVICE_MEM_ALLOC`, or a `DOMAIN` command that acts on a device, names a device marked `UPCIE_IPC_DEV_FLAG_FAILED`, or `DEVICE_MEM_EXPORT` names memory of such a device, as section 10 says |
 | `EPERM` | no | an observer sends an operation that an observer MUST NOT send, or a client sends an operation that requires an attachment, as section 5 says, and the client does not have that attachment |
 | `ENOSYS` | no | the server does not know the operation |
 | `EMSGSIZE` | no | the reply would be longer, or carry more descriptors, than agreed |
@@ -409,7 +415,11 @@ table is for an operation the server does not know.
 Where more than one status applies, a server SHOULD answer the first
 applicable status in this order: `EPROTO`; `EPERM` for an observer; `ENOSYS`;
 `EINVAL` for a short command; `ENODEV`; `EPERM` for a device the client is not
-attached to; `EIO`; then the operation's own. A client MUST NOT depend on
+attached to; `EIO`; then the operation's own. `UPCIE_IPC_OP_DEVICE_MEM_EXPORT`
+names the device through the command's `region`, so for that operation a
+server SHOULD answer `ENODEV` and `EIO` after the operation's `EOPNOTSUPP`,
+after `EINVAL` for `flags` or a zero `nbytes`, and after `ENOENT`, and MUST
+answer `ENOENT` before `EACCES` and `ERANGE`. A client MUST NOT depend on
 which of the applicable statuses the server answers.
 
 When a posted command fails, the server MUST close the connection, whatever
@@ -688,8 +698,9 @@ Statuses specific to this operation:
 
 `region` MUST be the handle of a mapping the client made with
 `UPCIE_IPC_OP_DMA_MAP`. A server MUST NOT remove a region that the server gave
-for a heap allocation or for memory of the server's own, nor a mapping the
-client reported. Neither the command nor the reply carries a descriptor.
+for a heap allocation, for memory of a device or for memory of the server's
+own, nor a mapping the client reported. Neither the command nor the reply
+carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -816,11 +827,12 @@ client's memory cannot be at those addresses in that case either.
 
 The client ends the client's attachment to the device that `dev_index` names.
 The command and the reply are the header alone. The client MUST have destroyed
-the client's channels on the device first. The client's mappings and heap
-allocations stay, since mappings and heap allocations belong to the address
-space and the connection. The server MUST release them when the connection
-closes, or at `UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_MAP_REPORT` and
-`UPCIE_IPC_OP_HEAP_FREE`. A later `UPCIE_IPC_OP_ATTACH` of the device is a
+the client's channels on the device, and freed the client's memory of the
+device with `UPCIE_IPC_OP_DEVICE_MEM_FREE`, first. The client's mappings and
+heap allocations stay, since mappings and heap allocations belong to the
+address space and the connection. The server MUST release them when the
+connection closes, or at `UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_MAP_REPORT`
+and `UPCIE_IPC_OP_HEAP_FREE`. A later `UPCIE_IPC_OP_ATTACH` of the device is a
 first attachment again. A client MAY detach from a device marked
 `UPCIE_IPC_DEV_FLAG_REMOVED`, and the detach frees the device's index once no
 other client is attached.
@@ -836,10 +848,17 @@ with the attachment, and answers a later `UPCIE_IPC_OP_DMA_UNMAP` of one of
 those mappings with `ENOENT`. The server never moves such a mapping to another
 address.
 
+Memory of the device does not end with the attachment, since the client can
+have exported a range of the memory. The server answers `UPCIE_IPC_OP_DETACH`
+with `EBUSY` while the client holds memory of the device, also for a device
+marked `UPCIE_IPC_DEV_FLAG_REMOVED` or `UPCIE_IPC_DEV_FLAG_FAILED`, and serves
+`UPCIE_IPC_OP_DEVICE_MEM_FREE` on such a device.
+
 Statuses specific to this operation:
 
-* `EBUSY`: the client has a channel on the device, or a mapping in an address
-  space that ends with the attachment, or the server's domain still holds
+* `EBUSY`: the client has a channel on the device, memory of the device, or a
+  mapping in an address space that ends with the attachment, or the server's
+  domain still holds
   something of the client's for the device, such as a queue that the domain
   made for the client.
 
@@ -1146,6 +1165,131 @@ Statuses specific to this operation:
 * `EPERM`: the client is in `UPCIE_IPC_ARRANGEMENT_MEDIATED`.
 * `EMSGSIZE`: the client agreed to take no descriptor.
 
+### UPCIE_IPC_OP_DEVICE_MEM_ALLOC
+
+The client allocates memory of the device that `dev_index` names, such as a
+GPU's memory, for the device to reach. The client MUST be attached to the
+device. `nbytes` is the length the client asks for. `align` is the alignment
+the client asks for of the address in the reply, or zero for the server's
+choice. `flags` MUST be zero. Neither the command nor the reply carries a
+descriptor.
+
+An allocation belongs to the client that made it. The server MAY allocate more
+than `nbytes`, in a granule or alignment of the server's own, and MUST answer
+in the reply's `nbytes` the length the server allocated. The reply gives the
+allocation's region handle in `region`, as section 11 describes, and in
+`address` the address at which the device reaches the first byte of the
+allocation, in the address space of the client's attachment to the device. To
+a client in `UPCIE_IPC_ARRANGEMENT_MEDIATED` the server MUST answer `address`
+as zero unless the attachment's address space is of
+`UPCIE_IPC_ASPACE_KIND_DEVICE`, as for `UPCIE_IPC_OP_DMA_MAP`. The region
+allows the device both reads and writes. The protocol gives the client's CPU
+no access to memory of a device.
+
+A server MUST NOT give a client memory of a device that holds data that an
+earlier allocation left there; a GPU device server, for example, zeroes the
+memory before the reply. The server's domain decides how much memory of the
+device each user's clients MAY hold together, and section 13 says what limits
+those amounts.
+
+An allocation, the allocation's region handle and the allocation's address
+stay valid while the device is marked `UPCIE_IPC_DEV_FLAG_FAILED`, and through
+what clears the flag: a reset with `UPCIE_IPC_OP_DEVICE_RESET`, or the server
+setting the device up again, as section 5 says. The contents of the
+allocation are undefined from the time the server marks the device failed or
+resets the device. The server MUST restore the device's access to the
+allocation, at the same address, before the server answers the reset and
+before the server clears the flag.
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "struct upcie_ipc_device_mem {"
+:end-at: "};"
+```
+
+Statuses specific to this operation:
+
+* `EOPNOTSUPP`: the server allocates no memory of the device that
+  `dev_index` names.
+* `EINVAL`: `nbytes` is zero, `align` is neither zero nor a power of two, or
+  `flags` is not zero.
+* `ENOMEM`: the device has no room for the allocation.
+* `ENOSPC`: the client holds as many regions as the server gives one client.
+* `EDQUOT`: the allocation would exceed what the server allows the client's
+  user to hold of the device's memory.
+
+A server MUST answer `EINVAL` for `flags`, for a zero `nbytes` and for an
+`align` that is neither zero nor a power of two before the server answers
+`ENOMEM`, `ENOSPC` or `EDQUOT`, so that a client learns of a malformed command
+also when the device's memory or the user's amount is used up.
+
+### UPCIE_IPC_OP_DEVICE_MEM_FREE
+
+The command has the layout of `struct upcie_ipc_device_mem`. The client names
+the allocation by the allocation's `region`, and MUST NOT use the memory after
+the reply. `flags` MUST be zero. The server MUST ignore `dev_index`, since the
+allocation names the allocation's device. Neither the command nor the reply
+carries a descriptor.
+
+A server MUST NOT give memory of which a range was exported with
+`UPCIE_IPC_OP_DEVICE_MEM_EXPORT` to another allocation, after
+`UPCIE_IPC_OP_DEVICE_MEM_FREE` or after the client's release, until the server
+closes the device, which ends every dma-buf of the device. Until then the
+memory MUST stay counted against the amount that the server allows the user of
+the client that exported the range. A server that can revoke one dma-buf for
+good, rather than for the duration of a reset, MAY instead revoke the
+allocation's dma-bufs at `UPCIE_IPC_OP_DEVICE_MEM_FREE` or at the release, and
+then give the memory to another allocation. Section 13 says why.
+
+Statuses specific to this operation:
+
+* `EOPNOTSUPP`: the server allocates no memory of any device.
+* `EINVAL`: `flags` is not zero.
+* `ENOENT`: `region` names no current allocation of the client's made with
+  `UPCIE_IPC_OP_DEVICE_MEM_ALLOC`.
+* `EBUSY`: a request of one of the client's channels, or the server's domain,
+  holds the allocation's region, as section 11 describes.
+
+### UPCIE_IPC_OP_DEVICE_MEM_EXPORT
+
+The command names a range of one of the client's allocations: the allocation
+by the allocation's `region`, and the range by `offset` and `nbytes` in the
+allocation. `flags` MUST be zero. The server MUST ignore `dev_index`, since the
+allocation names the allocation's device. The reply is the command's structure,
+and carries one descriptor: a dma-buf of the range, such as vfio-pci exports
+with `VFIO_DEVICE_FEATURE_DMA_BUF` for a range of a BAR. A client imports the
+dma-buf where a peer device needs to reach the range, such as an NVMe
+controller that reads into a GPU's memory. The server's domain decides which
+clients the server exports to.
+
+The dma-buf stays the client's after `UPCIE_IPC_OP_DEVICE_MEM_FREE` and after
+the connection closes, so the memory under the dma-buf stays out of other
+allocations, as the section on `UPCIE_IPC_OP_DEVICE_MEM_FREE` says.
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "struct upcie_ipc_device_mem_export {"
+:end-at: "};"
+```
+
+Statuses specific to this operation:
+
+* `EOPNOTSUPP`: the server exports no memory of any device, or none of the
+  allocation's device.
+* `EINVAL`: `nbytes` is zero, the range does not lie within the allocation,
+  `flags` is not zero, or the server does not export a range of that `offset`
+  and `nbytes`, as the paragraph after this list says.
+* `ENOENT`: `region` names no current allocation of the client's made with
+  `UPCIE_IPC_OP_DEVICE_MEM_ALLOC`.
+* `EACCES`: the server does not export to the client.
+* `ERANGE`: the range lies outside the part of the device's memory that the
+  device's BAR reaches.
+* `EMSGSIZE`: the client agreed to take no descriptor.
+
+A server MUST NOT answer `EINVAL` for a range that lies within the allocation
+and whose `offset` and `nbytes` are multiples of 4096 bytes, counted from the
+start of the allocation. A server MAY answer `EINVAL` for any other range.
+
 ## 7. Notices
 
 A server MAY send a client a notice, a command with
@@ -1243,7 +1387,9 @@ the clients, rather than the domain's blob, which a reader might need whole.
 The server MUST NOT cut the devices or the address spaces.
 
 The mappings include, as `UPCIE_IPC_MAP_KIND_DOMAIN`, the regions of the
-server's own memory that the server's domain gave a client.
+server's own memory that the server's domain gave a client, and each client's
+allocations of `UPCIE_IPC_OP_DEVICE_MEM_ALLOC`, in the address space of the
+client's attachment to the allocation's device.
 
 Each device and each mapping names its address space in `aspace`, by the
 address space's index among the address-space entries. A device's address
@@ -1321,10 +1467,12 @@ memory, and the server waits until the device has completed every request
 that holds one of the client's regions, and the domain lets go of the regions
 the domain holds and of the memory the domain entered; then the server unmaps
 the client's `UPCIE_IPC_OP_DMA_MAP` mappings and the mappings the client
-reported, frees the client's heap allocations, and frees the client's
-channels. The order is necessary because a queue has to be deleted, and a
-request completed, before the memory under the queue or the request is
-unmapped.
+reported, frees the client's heap allocations and memory of a device, and
+frees the client's channels. The order is necessary because a queue has to be
+deleted, and a request completed, before the memory under the queue or the
+request is unmapped. Memory of a device of which the client exported a range
+stays out of other allocations, as the section on
+`UPCIE_IPC_OP_DEVICE_MEM_FREE` says.
 
 A server always cleans up the memory of a client whose connection closed. A
 domain that cannot delete a queue, or cannot tell that the device has stopped
@@ -1338,16 +1486,18 @@ example by clearing Bus Master Enable in the command register or by a function
 reset, MUST mark the device with `UPCIE_IPC_DEV_FLAG_FAILED` in the status,
 and MUST answer `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`,
 `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`, `UPCIE_IPC_OP_ATTACH`,
-`UPCIE_IPC_OP_DMA_MAP` and `UPCIE_IPC_OP_CHANNEL_CREATE` for the device with
-`EIO` until a reset succeeds, or until the server sets the device up again and
+`UPCIE_IPC_OP_DMA_MAP`, `UPCIE_IPC_OP_CHANNEL_CREATE` and
+`UPCIE_IPC_OP_DEVICE_MEM_ALLOC` for the device, and
+`UPCIE_IPC_OP_DEVICE_MEM_EXPORT` of the device's memory, with `EIO` until a
+reset succeeds, or until the server sets the device up again and
 clears the flag. The server MUST answer a `DOMAIN` command that acts on the
 device in the same way, as section 6 says. In both cases the server MUST then
 unmap and free the client's memory as for any release. No device reaches the
 old IOVAs, so the server MAY give the old IOVAs to a later mapping. Memory the
 domain entered stays the domain's. A server that cannot stop the device MUST
-leave the client's mappings and heap allocations in place rather than give the
-IOVAs of that memory to another client while the device reaches the memory.
-The mappings and heap allocations MUST stay in place until a held region is
+leave the client's mappings, heap allocations and memory of a device in place
+rather than give the IOVAs of that memory to another client while the device
+reaches the memory. That memory MUST stay in place until a held region is
 let go or, when no region is held, until the server ends. Stopping the device
 also stops the device for the device's other clients; the cleanup has that
 cost.
@@ -1396,7 +1546,9 @@ addresses in that address space. The server MUST answer
 `UPCIE_IPC_OP_DEVICE_RESET` and `UPCIE_IPC_OP_STATUS` from such a client with
 `EPERM`, MUST answer `UPCIE_IPC_OP_HEAP_ALLOC`, `UPCIE_IPC_OP_HEAP_FREE` and
 `UPCIE_IPC_OP_MAP_REPORT` with `EOPNOTSUPP`, and MUST NOT pass such a client
-the address space nor the heap, which every client of the device shares. The
+the address space nor the heap, which every client of the device shares. Such
+a client MAY allocate, free and export memory of a device, since an allocation
+is the client's own. The
 server MUST choose the IOVAs of such a client's mappings, and MUST answer with
 `UPCIE_IPC_IOVA_POLICY_ALLOC`. A server MUST limit the bytes such a client
 pins; a limit on the number of the client's mappings alone does not bound the
@@ -1651,11 +1803,12 @@ device:
 ```
 
 A region is memory of a client's that the server names by a handle: a
-mapping made with `UPCIE_IPC_OP_DMA_MAP`, an allocation from the heap, or
-memory of the server's own, such as memory of the device, that the server's
-domain gives the client. The replies to `UPCIE_IPC_OP_DMA_MAP` and
-`UPCIE_IPC_OP_HEAP_ALLOC` give the handle, and a domain gives the handles of
-the domain's own memory in the domain's replies. The reply to
+mapping made with `UPCIE_IPC_OP_DMA_MAP`, an allocation from the heap, an
+allocation of a device's memory made with `UPCIE_IPC_OP_DEVICE_MEM_ALLOC`, or
+memory of the server's own that the server's domain gives the client. The
+replies to `UPCIE_IPC_OP_DMA_MAP`, `UPCIE_IPC_OP_HEAP_ALLOC` and
+`UPCIE_IPC_OP_DEVICE_MEM_ALLOC` give the handle, and a domain gives the
+handles of the domain's own memory in the domain's replies. The reply to
 `UPCIE_IPC_OP_MAP_REPORT` gives the handle of a mapping the client reported;
 `UPCIE_IPC_OP_DMA_UNMAP` does not remove a reported mapping. A handle is never
 zero, so zero names no region, and a handle is opaque to the client. A server
@@ -1664,8 +1817,8 @@ region is gone. The server decides how the device reaches a region: at one
 IOVA, through a description of its pages, or through a translation of the
 device's own. A mapping allows the reads and writes that the mapping's
 `UPCIE_IPC_DMA_MAP_FLAG_READ` and `UPCIE_IPC_DMA_MAP_FLAG_WRITE` give, a heap
-allocation allows both, and memory of the server's allows what the server's
-domain defines.
+allocation and an allocation of a device's memory allow both, and memory of
+the server's allows what the server's domain defines.
 
 A request, and a command of a domain, names memory by
 `struct upcie_ipc_ring_buf`: a region handle, an offset in the region and a
@@ -1677,9 +1830,11 @@ the region and does not wrap around. The device of a request is the device
 that the request's channel was created for, and the device of a command of a
 domain is the device that the command's `dev_index` names. A mapping, and a
 mapping that the client reported, lies in the address space of the client's
-attachment to the device that the mapping's command named. An allocation from
-the heap lies in every address space that holds the heap. Memory of the
-server's own lies in the address space where the server's domain put the
+attachment to the device that the mapping's command named, and an allocation
+of `UPCIE_IPC_OP_DEVICE_MEM_ALLOC` in the address space of the client's
+attachment to the device that the allocation's command named. An allocation
+from the heap lies in every address space that holds the heap. Other memory of
+the server's own lies in the address space where the server's domain put the
 memory. Devices that the client is attached to in one address space therefore
 reach the same regions of the client, and a device that the client is not
 attached to reaches none.
@@ -1692,9 +1847,9 @@ completion, so that a client that has taken the completion can unmap the
 memory. The domain holds a region that the device reaches outside requests,
 such as the memory under a queue that the domain created for the client, for
 as long as the device can reach it. A server MUST answer
-`UPCIE_IPC_OP_DMA_UNMAP` and `UPCIE_IPC_OP_HEAP_FREE` of a held region with
-`EBUSY`, and MUST NOT free memory of the server's own while that memory's
-region is held.
+`UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_HEAP_FREE` and
+`UPCIE_IPC_OP_DEVICE_MEM_FREE` of a held region with `EBUSY`, and MUST NOT
+free memory of the server's own while that memory's region is held.
 
 ### Aborted requests
 
@@ -1786,9 +1941,31 @@ the client's own into the address space, where every device attached to that
 address space reaches that memory. A server passes these descriptors only to
 clients that the server trusts with that reach; admission by user id, in
 section 3, is the protocol's only means to decide which clients those are. A
-client given a dma-buf, in `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`, reaches the
-range of the dma-buf, and keeps the dma-buf after the client's connection
-closes.
+client given a dma-buf, in `UPCIE_IPC_OP_DEVICE_REGION_EXPORT` or
+`UPCIE_IPC_OP_DEVICE_MEM_EXPORT`, reaches the range of the dma-buf, and keeps
+the dma-buf after the client's connection closes.
+
+`UPCIE_IPC_OP_DEVICE_REGION_EXPORT` names a range by vfio region and offset, a
+range that no client owns. When the server allocates the clients' memory of a
+device from a BAR, as a GPU device server does, a range of that BAR can hold
+another client's memory, and such a server exports no range with
+`UPCIE_IPC_OP_DEVICE_REGION_EXPORT`. `UPCIE_IPC_OP_DEVICE_MEM_EXPORT` names a
+range by the region handle of the client's own allocation, so the server
+exports only memory that the client holds.
+
+An importer holds a dma-buf for as long as the importer chooses, and vfio-pci
+ends the dma-buf only when the server closes the device: a reset of the device
+revokes the dma-buf for the duration of the reset and restores the dma-buf
+after the reset. Memory of a device that the server gave another allocation
+while a dma-buf of the memory exists would give the importer of the dma-buf
+the other allocation's data. A server therefore keeps exported memory out of
+other allocations, as the section on `UPCIE_IPC_OP_DEVICE_MEM_FREE` says, and
+counts the memory against the user of the client that exported the memory. A
+client that allocates, exports and frees in a loop then exhausts that user's
+amount only. A server that lets clients export MUST NOT allow the users of a
+device amounts of the device's memory that together exceed the device's
+memory; otherwise the exported memory of one user can take memory that the
+server allows another user.
 
 Without an IOMMU, a device reaches all of physical memory, and the heap's
 description holds physical addresses. Every client that the heap is passed

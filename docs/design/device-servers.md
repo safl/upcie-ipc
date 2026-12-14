@@ -530,7 +530,10 @@ The base then frees the client's memory; the base keeps the memory only when
 the device cannot be stopped at all. A domain that allocates
 memory of its own for a client, as a GPU server allocates device memory,
 enters that memory with `upcie_server_region_enter()`, and the client's
-requests name that memory like any other region.
+requests name that memory like any other region. A client that asks for
+memory of a device itself does so with `UPCIE_IPC_OP_DEVICE_MEM_ALLOC`, which
+the base serves through the domain's `device_mem_alloc`, `device_mem_free`
+and `device_mem_export`.
 HOMI runs its queue and admin operations, registration and the release of a
 client on the controller's thread (`cplane_serve_admin_main()`), which owns
 the admin queue. So `handle`, `region_info`, `reset` and `release` may return

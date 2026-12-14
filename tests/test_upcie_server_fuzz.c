@@ -8,7 +8,8 @@
  * A server is forked that serves two devices with no hardware behind them:
  * device 0 in an IOMMU address space that maps whatever it is given, device 1
  * in one without an IOMMU, where clients report physical addresses. Its domain
- * echoes messages and serves channels by completing each request it takes.
+ * echoes messages, serves channels by completing each request it takes, and
+ * allocates and exports device memory of 64 pages, shared by both devices.
  * It admits every client fully, except that some connections, at fixed
  * positions in their order, are admitted mediated or as observers.
  *
@@ -64,6 +65,9 @@
 #define POOL_MAX 64
 #define CHANS_MAX 8
 #define MEMFD_NBYTES (64 * 1024)
+#define OP_LAST UPCIE_IPC_OP_DEVICE_MEM_EXPORT ///< The highest operation number the client sends
+#define SRV_DEVMEM_BASE 0x40000000ULL
+#define SRV_DEVMEM_PAGE_NBYTES 4096ULL
 
 static char g_path[108];
 
@@ -98,6 +102,7 @@ static struct srv_chan g_chans[SRV_CHANS_MAX];
 static uint64_t g_admitted;
 static int g_quit;
 static int g_bar0 = -1;
+static uint64_t g_devmem_used; ///< A page of device memory per bit; exported ones stay set
 
 static enum upcie_server_admit
 srv_admit(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
@@ -186,6 +191,50 @@ srv_region_export(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSE
 	}
 
 	return 0;
+}
+
+static int
+srv_mem_alloc(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+	      uint32_t UPCIE_UNUSED(dev_index), uint64_t nbytes, uint64_t UPCIE_UNUSED(align),
+	      uint64_t *address, uint64_t *alloc_nbytes, uint64_t *cookie)
+{
+	uint64_t n = (nbytes + SRV_DEVMEM_PAGE_NBYTES - 1) / SRV_DEVMEM_PAGE_NBYTES;
+
+	if (nbytes > 8 * SRV_DEVMEM_PAGE_NBYTES) {
+		return -ENOMEM;
+	}
+	for (uint64_t first = 0; first + n <= 64; ++first) {
+		uint64_t bits = ((1ULL << n) - 1) << first;
+
+		if (!(g_devmem_used & bits)) {
+			g_devmem_used |= bits;
+			*address = SRV_DEVMEM_BASE + first * SRV_DEVMEM_PAGE_NBYTES;
+			*alloc_nbytes = n * SRV_DEVMEM_PAGE_NBYTES;
+			*cookie = bits;
+			return 0;
+		}
+	}
+
+	return -ENOMEM;
+}
+
+static void
+srv_mem_free(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+	     const struct upcie_server_map *map, int exported)
+{
+	if (!exported) {
+		g_devmem_used &= ~map->cookie;
+	}
+}
+
+static int
+srv_mem_export(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+	       const struct upcie_server_map *UPCIE_UNUSED(map), uint64_t UPCIE_UNUSED(offset),
+	       uint64_t UPCIE_UNUSED(nbytes), int *fd)
+{
+	*fd = memfd_create("upcie-fuzz-devmem", MFD_CLOEXEC);
+
+	return (*fd < 0) ? -EIO : 0;
 }
 
 static int
@@ -355,6 +404,9 @@ serve(void)
 		.handle = srv_handle,
 		.region_info = srv_region_info,
 		.region_export = srv_region_export,
+		.device_mem_alloc = srv_mem_alloc,
+		.device_mem_free = srv_mem_free,
+		.device_mem_export = srv_mem_export,
 		.reset = srv_reset,
 		.release = srv_release,
 		.attach = srv_attach,
@@ -517,7 +569,7 @@ struct client {
 	uint64_t closed;
 	uint64_t unanswered;
 	uint64_t ring_writes;
-	uint64_t ok[UPCIE_IPC_OP_DEVICE_EVENT + 1]; ///< Replies without an error, per operation
+	uint64_t ok[OP_LAST + 1]; ///< Replies without an error, per operation
 	uint64_t short_reports;
 	int last_ok; ///< Whether the last reply carried no error
 };
@@ -576,7 +628,7 @@ client_harvest(struct client *c, const uint8_t *buf, size_t n, int *fds, int nfd
 	if (!c->last_ok) {
 		goto out;
 	}
-	if (hdr->op <= UPCIE_IPC_OP_DEVICE_EVENT) {
+	if (hdr->op <= OP_LAST) {
 		c->ok[hdr->op] += 1;
 	}
 	if ((hdr->op == UPCIE_IPC_OP_DMA_MAP) && (n >= sizeof(struct upcie_ipc_dma_map))) {
@@ -588,6 +640,10 @@ client_harvest(struct client *c, const uint8_t *buf, size_t n, int *fds, int nfd
 
 		c->regions[c->nregions++ % POOL_MAX] = ha->region;
 		c->offsets[c->noffsets++ % POOL_MAX] = ha->offset;
+	} else if ((hdr->op == UPCIE_IPC_OP_DEVICE_MEM_ALLOC) &&
+		   (n >= sizeof(struct upcie_ipc_device_mem))) {
+		c->regions[c->nregions++ % POOL_MAX] =
+			((const struct upcie_ipc_device_mem *)buf)->region;
 	} else if ((hdr->op == UPCIE_IPC_OP_MAP_REPORT) &&
 		   (n >= sizeof(struct upcie_ipc_map_report))) {
 		c->regions[c->nregions++ % POOL_MAX] =
@@ -744,6 +800,11 @@ op_nbytes(uint16_t op)
 		return sizeof(struct upcie_ipc_region_export);
 	case UPCIE_IPC_OP_DEVICE_EVENT:
 		return sizeof(struct upcie_ipc_device_event);
+	case UPCIE_IPC_OP_DEVICE_MEM_ALLOC:
+	case UPCIE_IPC_OP_DEVICE_MEM_FREE:
+		return sizeof(struct upcie_ipc_device_mem);
+	case UPCIE_IPC_OP_DEVICE_MEM_EXPORT:
+		return sizeof(struct upcie_ipc_device_mem_export);
 	default:
 		return sizeof(struct upcie_ipc_hdr);
 	}
@@ -858,6 +919,20 @@ build_op(struct client *c, uint16_t op, uint8_t *buf, uint32_t *nfds)
 		struct upcie_ipc_region_export *e = (void *)buf;
 
 		e->index = (uint32_t)rnd_below(r, 3);
+		e->offset = 1024 * rnd_below(r, 5);
+		e->nbytes = 1024 * rnd_below(r, 5);
+	} break;
+	case UPCIE_IPC_OP_DEVICE_MEM_ALLOC:
+		((struct upcie_ipc_device_mem *)buf)->nbytes = 4096 * (1 + rnd_below(r, 4));
+		((struct upcie_ipc_device_mem *)buf)->align = 4096 * rnd_below(r, 2);
+		break;
+	case UPCIE_IPC_OP_DEVICE_MEM_FREE:
+		((struct upcie_ipc_device_mem *)buf)->region = pick(c, c->regions, c->nregions);
+		break;
+	case UPCIE_IPC_OP_DEVICE_MEM_EXPORT: {
+		struct upcie_ipc_device_mem_export *e = (void *)buf;
+
+		e->region = pick(c, c->regions, c->nregions);
 		e->offset = 1024 * rnd_below(r, 5);
 		e->nbytes = 1024 * rnd_below(r, 5);
 	} break;
@@ -1089,15 +1164,15 @@ client_step(struct client *c)
 		rnd_fill(r, buf, nbytes);
 	} else if (kind < 4) {
 		// A header of edge values, then random bytes
-		uint64_t len =
-			rnd_below(r, 4) ? rnd_edge(r) : op_nbytes((uint16_t)rnd_below(r, 18));
+		uint64_t len = rnd_below(r, 4) ? rnd_edge(r)
+					       : op_nbytes((uint16_t)rnd_below(r, OP_LAST + 1));
 
 		nbytes = (len < SEND_NBYTES_MAX) ? len : rnd_below(r, SEND_NBYTES_MAX);
 		if (nbytes < sizeof(*hdr)) {
 			nbytes = sizeof(*hdr);
 		}
 		rnd_fill(r, buf, nbytes);
-		hdr->op = (uint16_t)(rnd_below(r, 8) ? 1 + rnd_below(r, 17) : rnd(r));
+		hdr->op = (uint16_t)(rnd_below(r, 8) ? 1 + rnd_below(r, OP_LAST) : rnd(r));
 		hdr->nbytes = rnd_below(r, 2) ? (uint32_t)nbytes : (uint32_t)rnd_edge(r);
 		hdr->flags = rnd_below(r, 4) ? 0 : (uint32_t)rnd(r);
 		hdr->error = rnd_below(r, 4) ? 0 : (uint32_t)rnd(r);
@@ -1109,7 +1184,7 @@ client_step(struct client *c)
 		return client_short_report(c, buf);
 	} else {
 		// The message of an operation, with a field or two set to edge values
-		nbytes = build_op(c, (uint16_t)(1 + rnd_below(r, 17)), buf, &nfds);
+		nbytes = build_op(c, (uint16_t)(1 + rnd_below(r, OP_LAST)), buf, &nfds);
 		if (rnd_below(r, 2)) {
 			corrupt(c, buf + sizeof(*hdr), nbytes - sizeof(*hdr));
 		}
@@ -1302,7 +1377,7 @@ out:
 		       c->sent, c->answered, c->closed, c->ring_writes, c->short_reports,
 		       c->unanswered);
 		printf("# succeeded per op:");
-		for (int op = 1; op <= UPCIE_IPC_OP_DEVICE_EVENT; ++op) {
+		for (int op = 1; op <= OP_LAST; ++op) {
 			printf(" %d(%" PRIu64 ")", op, c->ok[op]);
 		}
 		printf("\n");

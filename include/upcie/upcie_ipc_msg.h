@@ -57,6 +57,12 @@ enum upcie_ipc_op {
 	UPCIE_IPC_OP_DETACH = 16,
 	/** A notice of the server's: a device was added or removed */
 	UPCIE_IPC_OP_DEVICE_EVENT = 17,
+	/** Memory of a device, for the client */
+	UPCIE_IPC_OP_DEVICE_MEM_ALLOC = 18,
+	/** Hand that memory back */
+	UPCIE_IPC_OP_DEVICE_MEM_FREE = 19,
+	/** A dma-buf of a range of that memory */
+	UPCIE_IPC_OP_DEVICE_MEM_EXPORT = 20,
 };
 
 /** The longest message before VERSION */
@@ -566,6 +572,66 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_heap_alloc, offset) == 48, "upcie_
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_heap_alloc, region) == 56, "upcie_ipc_heap_alloc.region")
 
 /**
+ * UPCIE_IPC_OP_DEVICE_MEM_ALLOC: memory of the device that hdr.dev_index names;
+ * UPCIE_IPC_OP_DEVICE_MEM_FREE: the allocation that region names, hdr.dev_index
+ * is not read
+ */
+struct upcie_ipc_device_mem {
+	/** The header */
+	struct upcie_ipc_hdr hdr;
+	/** Command: how much is wanted; reply: how much was allocated */
+	uint64_t nbytes;
+	/** Command: alignment of the start, 0 for the server's default */
+	uint64_t align;
+	/** Command: none defined; zero */
+	uint32_t flags;
+	/** Reserved, zero */
+	uint32_t _rsvd;
+	/** Reply, and the command when freeing: the allocation's region handle */
+	uint64_t region;
+	/** Reply: where the device reaches the first byte, in the attachment's address space */
+	uint64_t address;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_device_mem) == 72, "upcie_ipc_device_mem")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem, hdr) == 0, "upcie_ipc_device_mem.hdr")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem, nbytes) == 32, "upcie_ipc_device_mem.nbytes")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem, align) == 40, "upcie_ipc_device_mem.align")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem, flags) == 48, "upcie_ipc_device_mem.flags")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem, _rsvd) == 52, "upcie_ipc_device_mem._rsvd")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem, region) == 56, "upcie_ipc_device_mem.region")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem, address) == 64, "upcie_ipc_device_mem.address")
+
+/**
+ * UPCIE_IPC_OP_DEVICE_MEM_EXPORT: a range of an allocation of device memory, as
+ * a dma-buf
+ *
+ * The reply is this structure and carries the dma-buf as its one descriptor.
+ */
+struct upcie_ipc_device_mem_export {
+	/** The header */
+	struct upcie_ipc_hdr hdr;
+	/** The allocation's region handle */
+	uint64_t region;
+	/** The range's offset in the allocation */
+	uint64_t offset;
+	/** The range's length in bytes */
+	uint64_t nbytes;
+	/** None defined; zero */
+	uint32_t flags;
+	/** Reserved, zero */
+	uint32_t _rsvd;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_device_mem_export) == 64, "upcie_ipc_device_mem_export")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem_export, hdr) == 0, "upcie_ipc_device_mem_export.hdr")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem_export, region) == 32, "upcie_ipc_device_mem_export.region")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem_export, offset) == 40, "upcie_ipc_device_mem_export.offset")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem_export, nbytes) == 48, "upcie_ipc_device_mem_export.nbytes")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem_export, flags) == 56, "upcie_ipc_device_mem_export.flags")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_mem_export, _rsvd) == 60, "upcie_ipc_device_mem_export._rsvd")
+
+/**
  * What a mapping maps, in a UPCIE_IPC_OP_MAP_REPORT and in the status
  */
 enum upcie_ipc_map_kind {
@@ -579,7 +645,10 @@ enum upcie_ipc_map_kind {
 	UPCIE_IPC_MAP_KIND_DMABUF = 4,
 	/** An exported range of a BAR */
 	UPCIE_IPC_MAP_KIND_BAR = 5,
-	/** Memory of the server's, which its domain entered for the client */
+	/**
+	 * Memory of the server's, which its domain entered for the client, and
+	 * the client's memory of a device
+	 */
 	UPCIE_IPC_MAP_KIND_DOMAIN = 6,
 	/** Entries in the per-kind counts of a client */
 	UPCIE_IPC_MAP_KIND_COUNT = 7,
@@ -1008,6 +1077,9 @@ upcie_ipc_op_observable(uint32_t op)
 	case UPCIE_IPC_OP_DEVICE_REGION_EXPORT:
 	case UPCIE_IPC_OP_DETACH:
 	case UPCIE_IPC_OP_DEVICE_EVENT:
+	case UPCIE_IPC_OP_DEVICE_MEM_ALLOC:
+	case UPCIE_IPC_OP_DEVICE_MEM_FREE:
+	case UPCIE_IPC_OP_DEVICE_MEM_EXPORT:
 		return 0;
 	}
 	return 0;
@@ -1058,6 +1130,11 @@ upcie_ipc_op_cmd_nbytes(uint32_t op)
 		return sizeof(struct upcie_ipc_hdr);
 	case UPCIE_IPC_OP_DEVICE_EVENT:
 		return sizeof(struct upcie_ipc_device_event);
+	case UPCIE_IPC_OP_DEVICE_MEM_ALLOC:
+	case UPCIE_IPC_OP_DEVICE_MEM_FREE:
+		return sizeof(struct upcie_ipc_device_mem);
+	case UPCIE_IPC_OP_DEVICE_MEM_EXPORT:
+		return sizeof(struct upcie_ipc_device_mem_export);
 	}
 	return 0;
 }
@@ -1092,9 +1169,14 @@ upcie_ipc_op_reply_nbytes(uint32_t op)
 		return sizeof(struct upcie_ipc_region_export);
 	case UPCIE_IPC_OP_MAP_REPORT:
 		return sizeof(struct upcie_ipc_map_report);
+	case UPCIE_IPC_OP_DEVICE_MEM_ALLOC:
+		return sizeof(struct upcie_ipc_device_mem);
+	case UPCIE_IPC_OP_DEVICE_MEM_EXPORT:
+		return sizeof(struct upcie_ipc_device_mem_export);
 	case UPCIE_IPC_OP_DEVICE_RESET:
 	case UPCIE_IPC_OP_DMA_UNMAP:
 	case UPCIE_IPC_OP_HEAP_FREE:
+	case UPCIE_IPC_OP_DEVICE_MEM_FREE:
 	case UPCIE_IPC_OP_STATUS:
 	case UPCIE_IPC_OP_DOMAIN:
 	case UPCIE_IPC_OP_CHANNEL_DESTROY:

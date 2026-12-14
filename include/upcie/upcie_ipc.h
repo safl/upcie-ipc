@@ -1481,6 +1481,95 @@ upcie_ipc_conn_heap_free(struct upcie_ipc_conn *conn, uint64_t offset)
 }
 
 /**
+ * Allocate memory of a device the client is attached to
+ *
+ * @param conn The connection
+ * @param dev_index The device
+ * @param nbytes How much
+ * @param align Alignment of the start, 0 for the server's default
+ * @param mem Filled from the reply: the length allocated in nbytes, the
+ *            region handle in region, and in address where the device reaches
+ *            the first byte, in the address space of the client's attachment
+ *
+ * @return 0 on success, -EOPNOTSUPP when the device has no memory the server
+ *         allocates, -ENOMEM when that memory has no room, -EDQUOT when the
+ *         client's user holds as much as the server allows, negative errno as
+ *         upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_device_mem_alloc(struct upcie_ipc_conn *conn, uint32_t dev_index, uint64_t nbytes,
+				uint64_t align, struct upcie_ipc_device_mem *mem)
+{
+	memset(mem, 0, sizeof(*mem));
+	mem->hdr.op = UPCIE_IPC_OP_DEVICE_MEM_ALLOC;
+	mem->hdr.nbytes = sizeof(*mem);
+	mem->hdr.dev_index = dev_index;
+	mem->nbytes = nbytes;
+	mem->align = align;
+
+	return upcie_ipc_conn_request(conn, &mem->hdr, sizeof(*mem), NULL, 0, NULL, NULL);
+}
+
+/**
+ * Hand memory from upcie_ipc_conn_device_mem_alloc() back
+ *
+ * @return 0 on success, -ENOENT when region names no device memory of the
+ *         client's, -EBUSY when a request or the server's domain holds it,
+ *         negative errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_device_mem_free(struct upcie_ipc_conn *conn, uint64_t region)
+{
+	struct upcie_ipc_device_mem mem = {
+		.hdr = {.op = UPCIE_IPC_OP_DEVICE_MEM_FREE, .nbytes = sizeof(mem)},
+		.region = region,
+	};
+
+	return upcie_ipc_conn_request(conn, &mem.hdr, sizeof(mem), NULL, 0, NULL, NULL);
+}
+
+/**
+ * Export a range of memory from upcie_ipc_conn_device_mem_alloc() as a dma-buf
+ *
+ * @param conn The connection
+ * @param region The allocation's region handle
+ * @param offset The range's offset in the allocation
+ * @param nbytes The range's length
+ * @param fd Set to the dma-buf, which the caller closes, or -1 on error
+ *
+ * @return 0 on success, -EACCES when the server does not export to the client,
+ *         -ERANGE for a range the device's BAR does not reach, -EPROTO for a
+ *         reply without one descriptor, negative errno as
+ *         upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_device_mem_export(struct upcie_ipc_conn *conn, uint64_t region, uint64_t offset,
+				 uint64_t nbytes, int *fd)
+{
+	struct upcie_ipc_device_mem_export msg = {
+		.hdr = {.op = UPCIE_IPC_OP_DEVICE_MEM_EXPORT, .nbytes = sizeof(msg)},
+		.region = region,
+		.offset = offset,
+		.nbytes = nbytes,
+	};
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0;
+	int err;
+
+	*fd = -1;
+	err = upcie_ipc_conn_request(conn, &msg.hdr, sizeof(msg), NULL, 0, fds, &nfds);
+	if (!err && (nfds != 1)) {
+		upcie_ipc_fds_close(fds, &nfds);
+		err = -EPROTO;
+	}
+	if (!err) {
+		*fd = fds[0];
+	}
+
+	return err;
+}
+
+/**
  * Read what the server holds
  *
  * @param conn The connection

@@ -665,6 +665,38 @@ serve(int sock, enum serve_mode mode)
 				reply_nfds = nfds;
 				break;
 
+			// Replies outside the rules: an allocation of one byte is answered
+			// one byte short of the structure, any other by the header alone
+			case UPCIE_IPC_OP_DEVICE_MEM_ALLOC: {
+				const uint64_t want = ((struct upcie_ipc_device_mem *)buf)->nbytes;
+
+				upcie_server_reply_init(
+					msg, &req,
+					(want == 1) ? sizeof(struct upcie_ipc_device_mem) - 1
+						    : sizeof(*msg));
+				break;
+			}
+
+			// An export of region 0 is answered by the header alone, of 1 with no
+			// descriptor, of 2 with two, and of 3 one byte short of the structure
+			case UPCIE_IPC_OP_DEVICE_MEM_EXPORT: {
+				const uint64_t region =
+					((struct upcie_ipc_device_mem_export *)buf)->region;
+				const size_t full = sizeof(struct upcie_ipc_device_mem_export);
+
+				upcie_ipc_fds_close(fds, &nfds);
+				for (uint64_t i = 0;
+				     i < ((region == 1) ? 0 : ((region == 2) ? 2 : 1)); ++i) {
+					fds[nfds++] = open("/dev/null", O_RDONLY);
+				}
+				upcie_server_reply_init(msg, &req,
+							(region == 0)   ? sizeof(*msg)
+							: (region == 3) ? full - 1
+									: full);
+				reply_nfds = nfds;
+				break;
+			}
+
 			default:
 				upcie_server_reply_error(msg, &req, -ENOSYS);
 				break;
@@ -1644,6 +1676,47 @@ test_device_info_and_unknown_device(void)
 }
 
 /**
+ * A reply to DEVICE_MEM_ALLOC or DEVICE_MEM_EXPORT shorter than its structure,
+ * by the length of the rest or by one byte, and one to DEVICE_MEM_EXPORT with
+ * other than one descriptor, fail with EPROTO, and the export gives no
+ * descriptor
+ */
+static int
+test_device_memory_replies_outside_the_rules_are_refused(void)
+{
+	struct upcie_ipc_device_mem mem;
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	for (size_t i = 0; i < 2; ++i) {
+		const uint64_t want[] = {1, 4096};
+
+		err = upcie_ipc_conn_device_mem_alloc(&conn, 0, want[i], 0, &mem);
+		if (err != -EPROTO) {
+			printf("# FAILED: DEVICE_MEM_ALLOC of %" PRIu64 " bytes; err(%d)\n",
+			       want[i], err);
+			return -1;
+		}
+	}
+	for (uint64_t region = 0; region < 4; ++region) {
+		int before = nfds_open(), fd = 7;
+
+		err = upcie_ipc_conn_device_mem_export(&conn, region, 0, 4096, &fd);
+		if ((err != -EPROTO) || (fd != -1) || (nfds_open() != before)) {
+			printf("# FAILED: export of region(%" PRIu64 "); err(%d) fd(%d)\n", region,
+			       err, fd);
+			return -1;
+		}
+	}
+
+	return session_end(&s);
+}
+
+/**
  * An export answered with other than one descriptor is malformed, and the
  * descriptors that came are closed
  */
@@ -2184,6 +2257,8 @@ main(void)
 		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},
 		{"device_info_and_unknown_device", test_device_info_and_unknown_device},
 		{"an_export_takes_one_descriptor", test_an_export_takes_one_descriptor},
+		{"device_memory_replies_outside_the_rules_are_refused",
+		 test_device_memory_replies_outside_the_rules_are_refused},
 		{"region_info_grows_to_argsz", test_region_info_grows_to_argsz},
 		{"dma_map_overlap_and_unmap_by_region", test_dma_map_overlap_and_unmap_by_region},
 		{"status_of_another_version", test_status_of_another_version},

@@ -27,6 +27,9 @@ struct hotplug {
 	uint32_t requests;
 	uint32_t errors;
 	struct upcie_device *requested;
+	uint64_t mem_next;     ///< The address of the next allocation of device memory
+	uint32_t mem_frees;    ///< Allocations of device memory freed
+	uint32_t mem_free_dev; ///< The device the last free named
 };
 
 static struct hotplug g_hp;
@@ -101,6 +104,65 @@ hp_dev_error(void *arg, uint32_t UPCIE_UNUSED(dev_index))
 	((struct hotplug *)arg)->errors += 1;
 }
 
+static int
+hp_mem_alloc(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
+	     uint32_t UPCIE_UNUSED(dev_index), uint64_t nbytes, uint64_t UPCIE_UNUSED(align),
+	     uint64_t *address, uint64_t *alloc_nbytes, uint64_t *cookie)
+{
+	struct hotplug *hp = arg;
+
+	*address = hp->mem_next;
+	*alloc_nbytes = nbytes;
+	*cookie = 0;
+	hp->mem_next += nbytes;
+
+	return 0;
+}
+
+static void
+hp_mem_free(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
+	    const struct upcie_server_map *map, int UPCIE_UNUSED(exported))
+{
+	struct hotplug *hp = arg;
+
+	hp->mem_frees += 1;
+	hp->mem_free_dev = map->dev_index;
+}
+
+static int
+hp_mem_export(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+	      const struct upcie_server_map *UPCIE_UNUSED(map), uint64_t UPCIE_UNUSED(offset),
+	      uint64_t UPCIE_UNUSED(nbytes), int *fd)
+{
+	*fd = memfd_create("upcie-test-hotplug", MFD_CLOEXEC);
+
+	return (*fd < 0) ? -EIO : 0;
+}
+
+/**
+ * Send DEVICE_MEM_EXPORT of the first page of region with hdr.dev_index set to
+ * dev_index, and close the dma-buf
+ */
+static int
+hp_export_naming(struct upcie_ipc_conn *conn, uint64_t region, uint32_t dev_index)
+{
+	struct upcie_ipc_device_mem_export msg = {
+		.hdr = {.op = UPCIE_IPC_OP_DEVICE_MEM_EXPORT,
+			.nbytes = sizeof(msg),
+			.dev_index = dev_index},
+		.region = region,
+		.nbytes = 4096,
+	};
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0;
+	int err;
+
+	err = upcie_ipc_conn_request(conn, &msg.hdr, sizeof(msg), NULL, 0, fds, &nfds);
+	upcie_ipc_fds_close(fds, &nfds);
+
+	return err;
+}
+
 /**
  * Start a server with no devices, and connect a client to it
  */
@@ -127,7 +189,11 @@ hp_open(struct hotplug *hp, struct upcie_ipc_conn *conn)
 		.cq_slot_nbytes = 16,
 		.channel_open = hp_channel_open,
 		.channel_close = hp_channel_close,
+		.device_mem_alloc = hp_mem_alloc,
+		.device_mem_free = hp_mem_free,
+		.device_mem_export = hp_mem_export,
 	};
+	hp->mem_next = 0x40000000ULL;
 
 	err = upcie_server_connect_local(&hp->srv, conn, 0);
 	if (err) {
@@ -662,6 +728,102 @@ out:
 }
 
 /**
+ * Device memory of a removed device is exported no more, whatever device the
+ * command's dev_index names, and keeps its client attached, and so the
+ * device's index held, so that the free of the memory, by DEVICE_MEM_FREE or
+ * by the release, names no device that took the index
+ */
+static int
+test_device_memory_holds_the_index_of_a_removed_device(void)
+{
+	struct hotplug *hp = &g_hp;
+	struct upcie_ipc_device_mem mem, other;
+	struct upcie_ipc_conn conn;
+	int fd = -1, ret = -1, err;
+
+	if (hp_open(hp, &conn)) {
+		return -1;
+	}
+	if ((upcie_server_dev_add(&hp->srv, &hp->devs[0]) != 0) || hp_attach_dev(&conn, 0) ||
+	    upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem)) {
+		printf("# FAILED: add, attach and allocate\n");
+		goto out;
+	}
+	if (upcie_server_dev_remove(&hp->srv, 0)) {
+		printf("# FAILED: upcie_server_dev_remove()\n");
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_export(&conn, mem.region, 0, 4096, &fd);
+	if (err != -ENODEV) {
+		printf("# FAILED: DEVICE_MEM_EXPORT of a removed device; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &other);
+	if (err != -ENODEV) {
+		printf("# FAILED: DEVICE_MEM_ALLOC of a removed device; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_detach(&conn, 0);
+	if (err != -EBUSY) {
+		printf("# FAILED: DETACH with device memory of a removed device; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_server_dev_add(&hp->srv, &hp->devs[1]);
+	if (err != 1) {
+		printf("# FAILED: an add while device memory holds the index got index(%d)\n",
+		       err);
+		goto out;
+	}
+	err = upcie_ipc_conn_device_mem_free(&conn, mem.region);
+	if (err || (hp->mem_frees != 1) || (hp->mem_free_dev != 0)) {
+		printf("# FAILED: DEVICE_MEM_FREE of a removed device; err(%d) dev(%u)\n", err,
+		       hp->mem_free_dev);
+		goto out;
+	}
+	if (upcie_ipc_conn_detach(&conn, 0)) {
+		printf("# FAILED: DETACH once the memory is freed\n");
+		goto out;
+	}
+	err = upcie_server_dev_add(&hp->srv, &hp->devs[2]);
+	if (err != 0) {
+		printf("# FAILED: an add once the index is free got index(%d)\n", err);
+		goto out;
+	}
+
+	// The release frees device memory of a removed device too
+	if (hp_attach_dev(&conn, 0) ||
+	    upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &other) ||
+	    hp_attach_dev(&conn, 1) || upcie_ipc_conn_device_mem_alloc(&conn, 1, 4096, 0, &mem) ||
+	    upcie_server_dev_remove(&hp->srv, 1)) {
+		printf("# FAILED: allocate on devices 0 and 1, and remove device 1\n");
+		goto out;
+	}
+	if ((hp_export_naming(&conn, mem.region, 0) != -ENODEV) ||
+	    (hp_export_naming(&conn, mem.region, 63) != -ENODEV) ||
+	    hp_export_naming(&conn, other.region, 1) ||
+	    hp_export_naming(&conn, other.region, 63)) {
+		printf("# FAILED: DEVICE_MEM_EXPORT with dev_index naming another device\n");
+		goto out;
+	}
+	upcie_server_disconnect_local(&hp->srv, &conn);
+	if ((hp->mem_frees != 3) || (hp->mem_free_dev != 1) ||
+	    (upcie_server_dev_add(&hp->srv, &hp->devs[3]) != 1)) {
+		printf("# FAILED: the release; frees(%u) dev(%u)\n", hp->mem_frees,
+		       hp->mem_free_dev);
+		upcie_server_term(&hp->srv);
+		return -1;
+	}
+	upcie_server_term(&hp->srv);
+	return 0;
+out:
+	if (fd >= 0) {
+		close(fd);
+	}
+	hp_close(hp, &conn);
+	return ret;
+}
+
+/**
  * DETACH waits for the client's channels on the device and for the domain;
  * refused, it leaves the attachment as it was, and done, the next ATTACH is a
  * first one again
@@ -851,6 +1013,8 @@ main(void)
 		 test_a_removed_device_keeps_its_index_until_detached},
 		{"detach_waits_for_channels_and_the_domain",
 		 test_detach_waits_for_channels_and_the_domain},
+		{"device_memory_holds_the_index_of_a_removed_device",
+		 test_device_memory_holds_the_index_of_a_removed_device},
 		{"disconnect_local_releases_the_client",
 		 test_disconnect_local_releases_the_client},
 		{"a_client_in_the_servers_process_maps_the_heap",

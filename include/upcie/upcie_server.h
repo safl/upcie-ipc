@@ -359,7 +359,8 @@ upcie_server_error_text_put(struct upcie_server_conn *conn, struct upcie_ipc_hdr
 }
 
 /**
- * A mapping, a heap allocation or memory of the domain's, kept for a client
+ * A mapping, a heap allocation, memory of the domain's or an allocation of
+ * device memory, kept for a client
  *
  * Each is a region, a mapping the client reported too, and is named by its
  * handle: the generation in region_state and its slot. region_state holds the
@@ -376,8 +377,11 @@ struct upcie_server_map {
 	int used;                           ///< 0 when the slot is free
 	uint64_t region_state;
 	uint32_t region_access; ///< Its UPCIE_IPC_DMA_MAP_FLAG_READ and UPCIE_IPC_DMA_MAP_FLAG_WRITE
-	uint32_t dev_index;     ///< A mapping: the device its command named
-	uint64_t cookie;        ///< A mapping made by dma_map: what dma_map set, for dma_unmap
+	uint32_t dev_index;     ///< A mapping or device memory: the device its command named
+	/** A mapping made by dma_map, or device memory: what dma_map or device_mem_alloc set */
+	uint64_t cookie;
+	int device_mem; ///< Of kind UPCIE_IPC_MAP_KIND_DOMAIN: from UPCIE_IPC_OP_DEVICE_MEM_ALLOC
+	int exported;   ///< With device_mem: UPCIE_IPC_OP_DEVICE_MEM_EXPORT exported a range of it
 	/** A heap allocation in a heap without an IOMMU: the heap's dmamem, whose table the
 	 * server holds in memory no client maps */
 	struct dmamem *lut;
@@ -487,11 +491,11 @@ struct upcie_server_aspace_ops {
  * The server's domain, which the base hands what is not the protocol's
  *
  * The callbacks run on the thread that calls upcie_server_step(), with the
- * base's lock held. What finishes a release, stop, heap_free, released and the
- * mapper's dma_unmap, also runs on a thread that calls upcie_server_done() or
- * upcie_server_reclaim(), with the lock held. handle, region_info, reset,
- * channel_close and release may return -EINPROGRESS to answer
- * later from another thread, with upcie_server_send()
+ * base's lock held. What finishes a release, stop, heap_free, device_mem_free,
+ * released and the mapper's dma_unmap, also runs on a thread that calls
+ * upcie_server_done() or upcie_server_reclaim(), with the lock held. handle,
+ * region_info, reset, channel_close and release may return -EINPROGRESS to
+ * answer later from another thread, with upcie_server_send()
  * or upcie_server_done(); until then the base reads nothing more from that
  * connection and frees nothing of it. A callback must not call those two
  * itself, nor wait for a thread that does.
@@ -570,6 +574,74 @@ struct upcie_server_domain {
 			     uint32_t index, uint64_t offset, uint64_t nbytes, int *fd);
 
 	/**
+	 * Allocate memory of a device for UPCIE_IPC_OP_DEVICE_MEM_ALLOC: nbytes,
+	 * aligned to align, which is 0 for the domain's own alignment, for a
+	 * client attached to the device. Enter the memory in the address space
+	 * of the client's attachment, conn->aspaces[dev_index], and zero it, or
+	 * give memory that holds no data of another client. Set *address to
+	 * where the device reaches the first byte in that address space,
+	 * *alloc_nbytes to the length allocated, and *cookie to what
+	 * device_mem_free and device_mem_export need to find the allocation.
+	 * The base frees an allocation that is shorter than nbytes, wraps
+	 * around, is not aligned to align, or overlaps a region that the base
+	 * knows of in the address space, and answers EIO. Return 0 or a
+	 * negative errno, -ENOMEM when the memory has no room, -EDQUOT when
+	 * the allocation would exceed what the client's user may hold,
+	 * -EOPNOTSUPP for a device of which the domain allocates no memory.
+	 * Called with the base's lock held, from the thread that steps.
+	 * When NULL, the base answers EOPNOTSUPP to the three operations of
+	 * device memory. Set device_mem_alloc and device_mem_free together, and
+	 * set reset too: the base keeps the allocations through
+	 * UPCIE_IPC_OP_DEVICE_RESET, so reset restores the device's access to
+	 * each allocation, at the allocation's address, before reset returns 0,
+	 * or before the domain calls upcie_server_done() for a reset that
+	 * returned -EINPROGRESS. A domain that calls upcie_server_dev_recovered()
+	 * restores that access before the call
+	 */
+	int (*device_mem_alloc)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index,
+				uint64_t nbytes, uint64_t align, uint64_t *address,
+				uint64_t *alloc_nbytes, uint64_t *cookie);
+	/**
+	 * Free what device_mem_alloc gave, which map describes: its device in
+	 * map->dev_index, its address in map->status.iova and its length in
+	 * map->status.nbytes, and map->cookie. Called for
+	 * UPCIE_IPC_OP_DEVICE_MEM_FREE, at the release of the client after
+	 * release and once the device no longer reaches the memory, and for
+	 * UPCIE_IPC_OP_DEVICE_MEM_ALLOC, to return an allocation that the base
+	 * could not keep before any client saw it; map is then possibly on the
+	 * stack, with only status.iova, status.nbytes, status.client, dev_index,
+	 * cookie and device_mem set. Runs with the base's lock held, on the
+	 * thread that steps or that calls upcie_server_done(),
+	 * upcie_server_reclaim() or upcie_server_term(). A device that was
+	 * removed may still be named. exported is 1 when
+	 * device_mem_export exported a range of the allocation; the memory then
+	 * stays out of the device's allocator, and charged to the client's
+	 * user, until the server closes the device, unless the domain revoked
+	 * every dma-buf of the allocation for good. The base does not call
+	 * device_mem_free for the allocations of a client whose release failed
+	 * and whose devices could not be stopped, which stay in place until the
+	 * server ends; the domain frees its records of those in released
+	 */
+	void (*device_mem_free)(void *arg, struct upcie_server_conn *conn,
+				const struct upcie_server_map *map, int exported);
+	/**
+	 * Export nbytes at offset of the allocation that map describes as a
+	 * dma-buf, for UPCIE_IPC_OP_DEVICE_MEM_EXPORT; the base has checked that
+	 * the range lies within the allocation. Return 0 with *fd set to the
+	 * dma-buf, which the base closes once the reply is sent, or a negative
+	 * errno, -EACCES when the domain does not export to the client, -ERANGE
+	 * for a range the device's BAR does not reach, -EOPNOTSUPP for a device
+	 * whose memory the domain does not export. A range whose offset and
+	 * nbytes are multiples of 4096 bytes, counted from the start of the
+	 * allocation, is not answered with -EINVAL; any other range may be.
+	 * Called with the base's lock held, from the thread that steps. When
+	 * NULL, the base answers EOPNOTSUPP
+	 */
+	int (*device_mem_export)(void *arg, struct upcie_server_conn *conn,
+				 const struct upcie_server_map *map, uint64_t offset,
+				 uint64_t nbytes, int *fd);
+
+	/**
 	 * Reset a device; 0 or a negative errno. When NULL, the base resets a
 	 * device of upcie_server_dev_add() with upcie_device_reset()
 	 */
@@ -621,10 +693,11 @@ struct upcie_server_domain {
 
 	/**
 	 * Called when a client goes, before the base removes its mappings,
-	 * frees its heap memory and frees its channels, so the domain can stop
-	 * the device using them, put the regions it holds, free the memory it
-	 * entered and stop using the channels. A region the domain still holds,
-	 * as under a queue whose deletion failed, keeps every mapping of the
+	 * frees its heap memory and device memory, and frees its channels, so
+	 * the domain can stop the device using them, put the regions it holds,
+	 * free the memory it entered and stop using the channels; the base frees
+	 * the client's device memory with device_mem_free. A region the domain
+	 * still holds, as under a queue whose deletion failed, keeps every mapping of the
 	 * client in place. A domain without released frees what conn->domain
 	 * points to here. Return 0; a negative errno when a device may still
 	 * reach the client's memory, as after a failed delete of a queue in heap
@@ -662,10 +735,10 @@ struct upcie_server_domain {
 
 	/**
 	 * Called for UPCIE_IPC_OP_DETACH of a device by a client that has no
-	 * channel on it, before the base ends the attachment; undo what attach
-	 * did. Return 0, or a negative errno, as -EBUSY while the client holds
-	 * something of the domain's on the device, and the attachment stays.
-	 * NULL ends every attachment
+	 * channel and no device memory on it, before the base ends the
+	 * attachment; undo what attach did. Return 0, or a negative errno, as -EBUSY while the
+	 * client holds something of the domain's on the device, and the attachment stays. NULL
+	 * ends every attachment
 	 */
 	int (*detach)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index);
 
@@ -1309,7 +1382,8 @@ upcie_server_region_set(struct upcie_server_conn *conn, struct upcie_server_map 
 /**
  * Whether the client's attachment to the device dev_index reaches the region
  * map: a heap allocation in every address space that holds the heap, and any
- * other region in the address space it was mapped, reported or entered in
+ * other region in the address space it was mapped, reported, allocated or
+ * entered in
  */
 static inline int
 upcie_server_region_reaches(const struct upcie_server *srv, const struct upcie_server_conn *conn,
@@ -1427,7 +1501,8 @@ upcie_server_region_hold(const struct upcie_server *srv, struct upcie_server_con
  *             translated from the server's own table of the heap's addresses,
  *             and a report by physical addresses from the addresses it gave
  * @param held Set to the region held, for upcie_server_region_put(); for a
- *             mapping, (*held)->dev_index names the device it was made for
+ *             mapping or an allocation of device memory, (*held)->dev_index
+ *             names the device it was made for
  *
  * @return 0 on success, with the region held; -ESTALE when the handle names no
  *         current mapping of the client, -EFAULT when the range is empty,
@@ -1449,12 +1524,13 @@ upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_r
  * address of its range, as upcie_server_region_get() does, once the client's
  * attachment to that device reaches the region
  *
- * A mapping and a reported mapping lie in the address space of the attachment
- * whose device their command named, a heap allocation in every address space
- * that holds the heap, and a region the domain entered in the address space
- * it gave upcie_server_region_enter(). Devices that the client is attached to
- * in one address space reach the same regions of the client, and a device that
- * the client is not attached to reaches none.
+ * A mapping, a reported mapping and an allocation of device memory lie in the
+ * address space of the attachment whose device their command named, a heap
+ * allocation in every address space that holds the heap, and a region the
+ * domain entered in the address space it gave upcie_server_region_enter().
+ * Devices that the client is attached to in one address space reach the same
+ * regions of the client, and a device that the client is not attached to
+ * reaches none.
  *
  * @param srv The server
  * @param conn The client
@@ -1608,14 +1684,15 @@ upcie_server_region_enter(const struct upcie_server *srv, struct upcie_server_co
  * Called with the base's lock held. The domain may free the memory after.
  *
  * @return 0 on success, -ENOENT when the handle names no current region the
- *         domain entered, -EBUSY when the region is held
+ *         domain entered, as for an allocation of device memory, which the
+ *         base frees; -EBUSY when the region is held
  */
 static inline int
 upcie_server_region_remove(struct upcie_server_conn *conn, uint64_t handle)
 {
 	struct upcie_server_map *map = upcie_server_region_find(conn, handle);
 
-	if (!map || (map->status.kind != UPCIE_IPC_MAP_KIND_DOMAIN)) {
+	if (!map || (map->status.kind != UPCIE_IPC_MAP_KIND_DOMAIN) || map->device_mem) {
 		return -ENOENT;
 	}
 	if (upcie_server_region_retire(map)) {
@@ -1823,7 +1900,8 @@ upcie_server_dev_irqs_close(struct upcie_server *srv, uint32_t dev_index)
  *
  * The base answers the operations that name the device with EIO, but
  * UPCIE_IPC_OP_DEVICE_GET_INFO, UPCIE_IPC_OP_DEVICE_RESET,
- * UPCIE_IPC_OP_MAP_REPORT and UPCIE_IPC_OP_DETACH, until a
+ * UPCIE_IPC_OP_MAP_REPORT and UPCIE_IPC_OP_DETACH, and answers
+ * UPCIE_IPC_OP_DEVICE_MEM_EXPORT of the device's memory with EIO, until a
  * UPCIE_IPC_OP_DEVICE_RESET succeeds or the domain calls
  * upcie_server_dev_recovered(). A device already failed is not announced
  * again.
@@ -1950,11 +2028,15 @@ out:
  * and has its domain fail what the device held of every client. The base then
  * marks the device UPCIE_IPC_DEV_FLAG_REMOVED, answers every operation that
  * names it with ENODEV, but UPCIE_IPC_OP_DETACH and
- * UPCIE_IPC_OP_CHANNEL_DESTROY, and sends every connected client
+ * UPCIE_IPC_OP_CHANNEL_DESTROY, and UPCIE_IPC_OP_DEVICE_MEM_EXPORT of its
+ * memory with ENODEV too, and sends every connected client
  * UPCIE_IPC_OP_DEVICE_EVENT with UPCIE_IPC_DEVICE_EVENT_REMOVED. The index
  * stays the removed device's until no client is attached to it or holds a
  * mapping made for it; only then may upcie_server_dev_add() give it to another
- * device. The device is the
+ * device. A client's device memory of the removed device stays the client's
+ * until UPCIE_IPC_OP_DEVICE_MEM_FREE or the client's release, which call the
+ * domain's device_mem_free, and keeps the client attached, since
+ * UPCIE_IPC_OP_DETACH answers EBUSY until then. The device is the
  * caller's to close once this returns.
  *
  * @return 0 on success, -ENODEV for an index with no device, or a negative
@@ -2245,6 +2327,12 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 		case UPCIE_IPC_MAP_KIND_HEAP:
 			upcie_server_heap_free(srv, conn, map->heap_offset);
 			break;
+		case UPCIE_IPC_MAP_KIND_DOMAIN:
+			if (map->device_mem) {
+				srv->domain.device_mem_free(srv->domain.arg, conn, map,
+							    map->exported);
+			}
+			break;
 		default:
 			break;
 		}
@@ -2310,9 +2398,10 @@ upcie_server_reclaim(struct upcie_server *srv)
  * End a connection and release what its client held
  *
  * The domain's release runs first, then the base unmaps the client's
- * mappings, those it reported too, frees its heap memory and forgets the
- * regions the domain entered. When release returns -EINPROGRESS, the rest waits
- * for upcie_server_done(), and the connection keeps its place until then.
+ * mappings, those it reported too, frees its heap memory and device memory,
+ * and forgets the regions the domain entered. When release returns
+ * -EINPROGRESS, the rest waits for upcie_server_done(), and the connection
+ * keeps its place until then.
  */
 static inline void
 upcie_server_release(struct upcie_server *srv, struct upcie_server_conn *conn)
@@ -3064,6 +3153,9 @@ upcie_server_dev_check(const struct upcie_server *srv, const struct upcie_server
  * Clear UPCIE_IPC_DEV_FLAG_FAILED of a device the domain set up again itself,
  * as after a reset of its own; from a callback, or from any other thread
  *
+ * The domain restores the device's access to the device memory of every
+ * client, at each allocation's address, before it calls this.
+ *
  * @return 0, -ENODEV for a device the server does not have, or a negative
  *         errno when taking the base's lock failed
  */
@@ -3107,7 +3199,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	    (cmd.op == UPCIE_IPC_OP_DEVICE_GET_REGION_INFO) || (cmd.op == UPCIE_IPC_OP_ATTACH) ||
 	    (cmd.op == UPCIE_IPC_OP_CHANNEL_CREATE) || (cmd.op == UPCIE_IPC_OP_DMA_MAP) ||
 	    (cmd.op == UPCIE_IPC_OP_MAP_REPORT) || (cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT) ||
-	    (cmd.op == UPCIE_IPC_OP_DETACH)) {
+	    (cmd.op == UPCIE_IPC_OP_DETACH) || (cmd.op == UPCIE_IPC_OP_DEVICE_MEM_ALLOC)) {
 		if ((cmd.dev_index >= srv->ndevs) ||
 		    (!upcie_server_dev_present(srv, cmd.dev_index) &&
 		     (cmd.op != UPCIE_IPC_OP_DETACH))) {
@@ -3310,6 +3402,12 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	case UPCIE_IPC_OP_DETACH:
 		for (int i = 0; i < UPCIE_SERVER_CHANNELS_MAX; ++i) {
 			if (conn->channels[i] && (conn->channels[i]->dev_index == cmd.dev_index)) {
+				return -EBUSY;
+			}
+		}
+		for (uint32_t i = 0; conn->maps && (i < conn->maps_hi); ++i) {
+			if (conn->maps[i].used && conn->maps[i].device_mem &&
+			    (conn->maps[i].dev_index == cmd.dev_index)) {
 				return -EBUSY;
 			}
 		}
@@ -3685,6 +3783,128 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		return (int)sizeof(*msg);
 	}
 
+	case UPCIE_IPC_OP_DEVICE_MEM_ALLOC: {
+		struct upcie_ipc_device_mem *mem = (void *)msg;
+		const uint8_t aspace = conn->aspaces[cmd.dev_index];
+		uint64_t address = 0, nbytes = 0, cookie = 0;
+		struct upcie_server_map *map;
+		int err, overlaps;
+
+		if (!srv->domain.device_mem_alloc || !srv->domain.device_mem_free) {
+			return -EOPNOTSUPP;
+		}
+		if (!mem->nbytes || (mem->align & (mem->align - 1)) || mem->flags) {
+			return -EINVAL;
+		}
+		err = srv->domain.device_mem_alloc(srv->domain.arg, conn, cmd.dev_index,
+						   mem->nbytes, mem->align, &address, &nbytes,
+						   &cookie);
+		if (err) {
+			return (err < 0) ? err : -EIO;
+		}
+		overlaps = upcie_server_map_overlaps(srv, aspace, address, nbytes);
+		map = overlaps ? NULL
+			       : upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_DOMAIN, address,
+						      nbytes);
+		if (!map) {
+			struct upcie_server_map undo = {
+				.status = {.iova = address, .nbytes = nbytes, .client = conn->id},
+				.dev_index = cmd.dev_index,
+				.cookie = cookie,
+				.device_mem = 1,
+			};
+
+			srv->domain.device_mem_free(srv->domain.arg, conn, &undo, 0);
+			return overlaps ? -EIO : -ENOSPC;
+		}
+		map->status.aspace = aspace;
+		map->dev_index = cmd.dev_index;
+		map->cookie = cookie;
+		map->device_mem = 1;
+		if ((nbytes < mem->nbytes) || (nbytes > UINT64_MAX - address) ||
+		    (mem->align && (address & (mem->align - 1)))) {
+			srv->domain.device_mem_free(srv->domain.arg, conn, map, 0);
+			upcie_server_map_clear(map);
+			return -EIO;
+		}
+		mem->nbytes = nbytes;
+		mem->_rsvd = 0;
+		mem->region = upcie_server_region_set(
+			conn, map, UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+		// As DMA_MAP answers a mediated client
+		mem->address = (conn->mediated &&
+				(srv->aspaces[aspace].kind != UPCIE_IPC_ASPACE_KIND_DEVICE))
+				       ? 0
+				       : address;
+		return sizeof(*mem);
+	}
+
+	case UPCIE_IPC_OP_DEVICE_MEM_FREE: {
+		struct upcie_ipc_device_mem *mem = (void *)msg;
+		struct upcie_server_map *map;
+
+		if (!srv->domain.device_mem_alloc || !srv->domain.device_mem_free) {
+			return -EOPNOTSUPP;
+		}
+		if (mem->flags) {
+			return -EINVAL;
+		}
+		map = upcie_server_region_find(conn, mem->region);
+		if (!map || !map->device_mem) {
+			return -ENOENT;
+		}
+		if (upcie_server_region_retire(map)) {
+			return -EBUSY;
+		}
+		srv->domain.device_mem_free(srv->domain.arg, conn, map, map->exported);
+		upcie_server_map_clear(map);
+		return (int)sizeof(*msg);
+	}
+
+	case UPCIE_IPC_OP_DEVICE_MEM_EXPORT: {
+		struct upcie_ipc_device_mem_export *ex = (void *)msg;
+		struct upcie_server_map *map;
+		int fd = -1, err;
+
+		if (!srv->domain.device_mem_alloc || !srv->domain.device_mem_free ||
+		    !srv->domain.device_mem_export) {
+			return -EOPNOTSUPP;
+		}
+		if (ex->flags || !ex->nbytes) {
+			return -EINVAL;
+		}
+		map = upcie_server_region_find(conn, ex->region);
+		if (!map || !map->device_mem) {
+			return -ENOENT;
+		}
+		if (!upcie_server_dev_present(srv, map->dev_index)) {
+			return -ENODEV;
+		}
+		if (srv->devs[map->dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) {
+			return -EIO;
+		}
+		if ((ex->offset >= map->status.nbytes) ||
+		    (ex->nbytes > map->status.nbytes - ex->offset)) {
+			return -EINVAL;
+		}
+		if (conn->fds_max < 1) {
+			return -EMSGSIZE;
+		}
+		err = srv->domain.device_mem_export(srv->domain.arg, conn, map, ex->offset,
+						    ex->nbytes, &fd);
+		if (err) {
+			return (err < 0) ? err : -EIO;
+		}
+		if (fd < 0) {
+			return -EIO;
+		}
+		// An importer may hold the dma-buf from here on, whatever becomes of the reply
+		map->exported = 1;
+		ex->_rsvd = 0;
+		reply_fds[(*reply_nfds)++] = fd;
+		return sizeof(*ex);
+	}
+
 	default:
 		return -ENOSYS;
 	}
@@ -3855,7 +4075,9 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 		n = -EINVAL;
 	} else {
 		n = upcie_server_dispatch(srv, conn, msg, fds, nfds, reply_fds, &reply_nfds);
-		if ((cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT) && reply_nfds) {
+		if (((cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT) ||
+		     (cmd.op == UPCIE_IPC_OP_DEVICE_MEM_EXPORT)) &&
+		    reply_nfds) {
 			exported = reply_fds[0];
 		}
 		if ((n >= 0) && (reply_nfds > conn->fds_max)) {
@@ -4036,13 +4258,12 @@ upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
  * Finish what a callback owed with -EINPROGRESS, with no payload
  *
  * May be called from any thread, but not from inside a callback, which returns
- * its answer instead. After a release, the base removes the
- * client's mappings, frees its heap memory and ends the connection, and a
- * negative err has it stop the client's devices first, as release's own
- * failure does; after a
- * command, it replies with err, or with no payload when err is 0. After a
- * command with UPCIE_IPC_HDR_FLAG_NO_REPLY it sends nothing, and a negative
- * err ends the connection.
+ * its answer instead. After a release, the base removes the client's
+ * mappings, frees its heap memory and device memory and ends the connection,
+ * and a negative err has it stop the client's devices first, as release's own
+ * failure does; after a command, it replies with err, or with no payload when
+ * err is 0. After a command with UPCIE_IPC_HDR_FLAG_NO_REPLY it sends
+ * nothing, and a negative err ends the connection.
  *
  * @param srv The server
  * @param conn The connection the answer is owed to
