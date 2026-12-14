@@ -7,7 +7,8 @@
  *
  * The server base of upcie_server.h, forked with no device and no domain, passes every check. A
  * server that answers VERSION as the base does, and every other command with EOPNOTSUPP while
- * keeping the connection, fails every check but "version".
+ * keeping the connection, fails every check but "version", "heap_sealed" and "device_mem", which
+ * pass a server that refuses every attachment and serves no device memory.
  */
 #define _GNU_SOURCE
 #include <upcie/upcie_ipc_all.h>
@@ -22,14 +23,23 @@ static int g_observers;
 static int g_mediated;
 static int g_device; ///< 0: no device; 1: device 0, healthy; 2: device 0, failed
 static int g_heap;   ///< 0: no heap; 1: a heap; 2: a heap shorter than the server says
+static int g_devmem; ///< The server allocates and exports memory of its device
 static int g_wrong_errno = EOPNOTSUPP;
 static uint16_t g_wrong_op;
+static int g_wrong_op_errno = EOPNOTSUPP; ///< What serve_wrong() answers g_wrong_op with
 /**
  * serve_wrong() answers ATTACH with a heap: 1 a memfd without seals; 2 a reply of a header alone;
  * 3 a memfd with F_SEAL_SHRINK and F_SEAL_GROW alone; 4 a file that is no memfd; 5 no descriptor
  */
 static int g_wrong_heap;
 static int g_wrong_notice; ///< serve_wrong() sends a notice with a memfd before each reply
+/**
+ * serve_wrong() answers as if they succeeded: with bit 0, ATTACH; with bit 1, DEVICE_MEM_ALLOC
+ * of some bytes with flags; with bit 2, DEVICE_MEM_ALLOC of zero bytes; with bit 3,
+ * DEVICE_MEM_ALLOC of some bytes and align 3; with bit 4, DEVICE_MEM_ALLOC of 4096 bytes, align 0
+ * and no flags. With bit 5, serve_wrong() closes the connection at ATTACH
+ */
+static int g_wrong_devmem;
 static int g_noisy;
 
 /**
@@ -71,6 +81,47 @@ admit_mediated(void *arg, const struct ucred *cred)
 }
 
 static int
+devmem_alloc(void *arg, struct upcie_server_conn *conn, uint32_t dev_index, uint64_t nbytes,
+	     uint64_t align, uint64_t *address, uint64_t *alloc_nbytes, uint64_t *cookie)
+{
+	(void)arg;
+	(void)conn;
+	(void)dev_index;
+	(void)align;
+
+	*address = 0x40000000ULL;
+	*alloc_nbytes = nbytes;
+	*cookie = 0;
+
+	return 0;
+}
+
+static void
+devmem_free(void *arg, struct upcie_server_conn *conn, const struct upcie_server_map *map,
+	    int exported)
+{
+	(void)arg;
+	(void)conn;
+	(void)map;
+	(void)exported;
+}
+
+static int
+devmem_export(void *arg, struct upcie_server_conn *conn, const struct upcie_server_map *map,
+	      uint64_t offset, uint64_t nbytes, int *fd)
+{
+	(void)arg;
+	(void)conn;
+	(void)map;
+	(void)offset;
+	(void)nbytes;
+
+	*fd = memfd_create("upcie-test-devmem", MFD_CLOEXEC);
+
+	return (*fd < 0) ? -EIO : 0;
+}
+
+static int
 reset_exits(void *arg, uint32_t dev_index)
 {
 	(void)arg;
@@ -103,6 +154,11 @@ serve_base(void)
 	if (g_mediated) {
 		srv.admit = admit_mediated;
 		srv.pin_max_nbytes = 1 << 20;
+	}
+	if (g_devmem) {
+		srv.domain.device_mem_alloc = devmem_alloc;
+		srv.domain.device_mem_free = devmem_free;
+		srv.domain.device_mem_export = devmem_export;
 	}
 	if (g_device) {
 		dev.backend = UPCIE_IPC_BACKEND_UIO;
@@ -185,6 +241,27 @@ wrong_heap_fd(void)
 	return fd;
 }
 
+/**
+ * Whether serve_wrong() answers cmd as if it succeeded, as g_wrong_devmem says
+ */
+static int
+wrong_succeeds(const struct upcie_ipc_hdr *cmd)
+{
+	const struct upcie_ipc_device_mem *mem = (const void *)cmd;
+
+	if (cmd->op == UPCIE_IPC_OP_ATTACH) {
+		return g_wrong_devmem & 1;
+	}
+	if ((cmd->op != UPCIE_IPC_OP_DEVICE_MEM_ALLOC) || (cmd->nbytes < sizeof(*mem))) {
+		return 0;
+	}
+
+	return ((g_wrong_devmem & 2) && mem->nbytes && mem->flags) ||
+	       ((g_wrong_devmem & 4) && !mem->nbytes) ||
+	       ((g_wrong_devmem & 8) && mem->nbytes && (mem->align == 3)) ||
+	       ((g_wrong_devmem & 16) && (mem->nbytes == 4096) && !mem->align && !mem->flags);
+}
+
 static void
 serve_wrong(void)
 {
@@ -235,6 +312,21 @@ serve_wrong(void)
 				}
 				close(fd);
 			}
+			if ((g_wrong_devmem & 32) && (cmd->op == UPCIE_IPC_OP_ATTACH)) {
+				break;
+			}
+			if (wrong_succeeds(cmd)) {
+				union {
+					struct upcie_ipc_hdr hdr;
+					struct upcie_ipc_attach attach;
+					struct upcie_ipc_device_mem mem;
+				} ok = {.hdr = *cmd};
+
+				ok.hdr.flags = UPCIE_IPC_HDR_TYPE_REPLY;
+				ok.hdr.nbytes = upcie_ipc_op_reply_nbytes(cmd->op);
+				send(sock, &ok, ok.hdr.nbytes, MSG_NOSIGNAL);
+				continue;
+			}
 			if (g_wrong_heap && (cmd->op == UPCIE_IPC_OP_ATTACH)) {
 				struct upcie_ipc_attach attach = {.hdr = *cmd};
 				int fd = wrong_heap_fd();
@@ -252,7 +344,7 @@ serve_wrong(void)
 				continue;
 			}
 			upcie_server_reply_error(&reply.hdr, cmd,
-						 (cmd->op == g_wrong_op) ? EOPNOTSUPP
+						 (cmd->op == g_wrong_op) ? g_wrong_op_errno
 									 : g_wrong_errno);
 			send(sock, &reply.hdr, sizeof(reply.hdr), MSG_NOSIGNAL);
 		}
@@ -366,15 +458,16 @@ test_the_server_base_conforms(void)
 
 /**
  * Every check passes the server base when it mediates each peer and so answers STATUS with EPERM,
- * when it has a device, and when that device failed, which an unattached client may reset; the
- * checks reset no device, as reset_exits() would end the server
+ * when it has a device, when that device failed, which an unattached client may reset, and with
+ * device memory or without; the checks reset no device, as reset_exits() would end the server
  */
 static int
 test_each_configuration_conforms(void)
 {
 	static const struct {
-		int mediated, device;
-	} cases[] = {{1, 0}, {0, 1}, {1, 1}, {0, 2}, {1, 2}};
+		int mediated, device, devmem;
+	} cases[] = {{1, 0, 0}, {0, 1, 0}, {1, 1, 0}, {0, 2, 0}, {1, 2, 0},
+		     {0, 0, 1}, {1, 0, 1}, {0, 1, 1}, {1, 1, 1}, {0, 2, 1}};
 
 	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
 		struct tally t = {0};
@@ -383,9 +476,11 @@ test_each_configuration_conforms(void)
 
 		g_mediated = cases[i].mediated;
 		g_device = cases[i].device;
+		g_devmem = cases[i].devmem;
 		pid = start(serve_base);
 		g_mediated = 0;
 		g_device = 0;
+		g_devmem = 0;
 		if (pid < 0) {
 			printf("# FAILED: the server did not start\n");
 			return -1;
@@ -394,8 +489,8 @@ test_each_configuration_conforms(void)
 		stop(pid);
 		failed = outcomes(&t, NULL, 0);
 		if (failed) {
-			printf("# FAILED: mediated(%d) device(%d)\n", cases[i].mediated,
-			       cases[i].device);
+			printf("# FAILED: mediated(%d) device(%d) devmem(%d)\n", cases[i].mediated,
+			       cases[i].device, cases[i].devmem);
 			return -1;
 		}
 	}
@@ -521,7 +616,7 @@ test_a_server_that_admits_observers(void)
 {
 	static const char *const need_client[] = {
 		"unknown_operation", "short_command", "no_such_device",
-		"unattached",        "heap_sealed",
+		"unattached",        "heap_sealed",   "device_mem",
 	};
 	struct tally t = {0};
 	pid_t pid;
@@ -555,8 +650,9 @@ test_a_wrong_server_fails(void)
 	upcie_ipc_conform_run(g_path, TIMEOUT_MS, record, &t);
 	stop(pid);
 	for (size_t i = 0; (i < nchecks) && (nfailing < 32); ++i) {
-		// A server may refuse an attachment, and then passes no heap to check
-		if (strcmp(checks[i].name, "version") && strcmp(checks[i].name, "heap_sealed")) {
+		// A server may refuse an attachment, and serve no device memory
+		if (strcmp(checks[i].name, "version") && strcmp(checks[i].name, "heap_sealed") &&
+		    strcmp(checks[i].name, "device_mem")) {
 			failing[nfailing++] = checks[i].name;
 		}
 	}
@@ -599,6 +695,65 @@ test_a_wrong_server_fails(void)
 }
 
 /**
+ * "device_mem" fails a server that answers DEVICE_MEM_FREE or DEVICE_MEM_EXPORT of no region
+ * otherwise than with ENOENT or EOPNOTSUPP, one that allocates for any one DEVICE_MEM_ALLOC
+ * that no allocation satisfies, one that answers such a DEVICE_MEM_ALLOC with ENOMEM or ENOENT,
+ * and one that does not answer ATTACH
+ */
+static int
+test_device_mem_is_checked(void)
+{
+	static const struct {
+		int errnum;
+		uint16_t op;
+		int op_errnum, devmem;
+		const char *why;
+	} cases[] = {
+		{ENOENT, 0, 0, 0, NULL},
+		{EPERM, 0, 0, 0, "op(19) failed with EPERM"},
+		{EINVAL, 0, 0, 0, "op(19) failed with EINVAL"},
+		{ENOENT, UPCIE_IPC_OP_DEVICE_MEM_EXPORT, EPERM, 0, "op(20) failed with EPERM"},
+		{ENOENT, UPCIE_IPC_OP_DEVICE_MEM_EXPORT, EINVAL, 0, "op(20) failed with EINVAL"},
+		{EOPNOTSUPP, 0, 0, 1 | 2, "op(18) succeeded"},
+		{EOPNOTSUPP, 0, 0, 1 | 4, "op(18) succeeded"},
+		{EOPNOTSUPP, 0, 0, 1 | 8, "op(18) succeeded"},
+		{ENOENT, UPCIE_IPC_OP_DEVICE_MEM_ALLOC, ENOMEM, 1, "op(18) failed with errno(12)"},
+		{ENOENT, 0, 0, 1, "op(18) failed with ENOENT"},
+		{ENOENT, 0, 0, 32, "closed the connection"},
+	};
+	static const char *const names[] = {"device_mem"};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+		struct tally t = {0};
+		pid_t pid;
+		int failed;
+
+		g_wrong_errno = cases[i].errnum;
+		g_wrong_op = cases[i].op;
+		g_wrong_op_errno = cases[i].op_errnum;
+		g_wrong_devmem = cases[i].devmem;
+		pid = start(serve_wrong);
+		g_wrong_errno = EOPNOTSUPP;
+		g_wrong_op = 0;
+		g_wrong_op_errno = EOPNOTSUPP;
+		g_wrong_devmem = 0;
+		if (pid < 0) {
+			printf("# FAILED: the server did not start\n");
+			return -1;
+		}
+		failed = upcie_ipc_conform_run_only(g_path, TIMEOUT_MS, names, 1, record, &t);
+		stop(pid);
+		if ((t.n != 1) || (failed != (cases[i].why ? 1 : 0)) ||
+		    (cases[i].why && !strstr(t.whys[0], cases[i].why))) {
+			printf("# FAILED: case %zu gave failed(%d) n(%d)\n", i, failed, t.n);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/**
  * "unattached" sees each operation of section 5 that needs the client attached: it passes a server
  * that answers EPERM to every command, and fails one that answers any of them otherwise
  */
@@ -610,6 +765,7 @@ test_unattached_sees_each_operation(void)
 		UPCIE_IPC_OP_DMA_MAP,
 		UPCIE_IPC_OP_MAP_REPORT,
 		UPCIE_IPC_OP_CHANNEL_CREATE,
+		UPCIE_IPC_OP_DEVICE_MEM_ALLOC,
 	};
 	static const char *const names[] = {"unattached"};
 	int ret = 0;
@@ -632,6 +788,30 @@ test_unattached_sees_each_operation(void)
 		stop(pid);
 		if ((t.n != 1) || (failed != (ops[i] ? 1 : 0))) {
 			printf("# FAILED: op(%u) gave failed(%d) n(%d)\n", ops[i], failed, t.n);
+			ret = -1;
+		}
+	}
+
+	// A DEVICE_MEM_ALLOC that would succeed whole, as an attached client's would
+	if (!ret) {
+		struct tally t = {0};
+		pid_t pid;
+		int failed;
+
+		g_wrong_errno = EPERM;
+		g_wrong_devmem = 16;
+		pid = start(serve_wrong);
+		g_wrong_errno = EOPNOTSUPP;
+		g_wrong_devmem = 0;
+		if (pid < 0) {
+			printf("# FAILED: the server did not start\n");
+			return -1;
+		}
+		failed = upcie_ipc_conform_run_only(g_path, TIMEOUT_MS, names, 1, record, &t);
+		stop(pid);
+		if ((t.n != 1) || !failed || !strstr(t.whys[0], "op(18) succeeded")) {
+			printf("# FAILED: an unattached allocation that succeeds; failed(%d)\n",
+			       failed);
 			ret = -1;
 		}
 	}
@@ -739,6 +919,7 @@ main(void)
 		{"a_wrong_server_fails", test_a_wrong_server_fails},
 		{"a_server_that_admits_observers", test_a_server_that_admits_observers},
 		{"the_heap_is_checked", test_the_heap_is_checked},
+		{"device_mem_is_checked", test_device_mem_is_checked},
 		{"no_descriptor_is_left_open", test_no_descriptor_is_left_open},
 		{"notices_during_the_checks", test_notices_during_the_checks},
 		{"each_configuration_conforms", test_each_configuration_conforms},

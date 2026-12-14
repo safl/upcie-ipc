@@ -769,6 +769,7 @@ upcie_ipc_conform_unattached(struct upcie_ipc_conform *cf)
 		UPCIE_IPC_OP_DMA_MAP,
 		UPCIE_IPC_OP_MAP_REPORT,
 		UPCIE_IPC_OP_CHANNEL_CREATE,
+		UPCIE_IPC_OP_DEVICE_MEM_ALLOC,
 	};
 	uint8_t buf[UPCIE_IPC_MSG_NBYTES_BASE + UPCIE_IPC_ERROR_TEXT_NBYTES];
 	const uint32_t perm = EPERM, perm_or_nodev[] = {EPERM, ENODEV};
@@ -782,6 +783,7 @@ upcie_ipc_conform_unattached(struct upcie_ipc_conform *cf)
 		struct upcie_ipc_dma_map map;
 		struct upcie_ipc_map_report report;
 		struct upcie_ipc_channel_info channel;
+		struct upcie_ipc_device_mem mem;
 	} other;
 	struct upcie_ipc_hdr detach;
 	int sock, n, ret = -1;
@@ -819,6 +821,9 @@ upcie_ipc_conform_unattached(struct upcie_ipc_conform *cf)
 		if (ops[i] == UPCIE_IPC_OP_DMA_MAP) {
 			other.map.argsz = sizeof(other.map) - sizeof(other.map.hdr);
 			other.map.size = 4096;
+		}
+		if (ops[i] == UPCIE_IPC_OP_DEVICE_MEM_ALLOC) {
+			other.mem.nbytes = 4096;
 		}
 		n = upcie_ipc_conform_request(cf, sock, &other.hdr, buf, sizeof(buf));
 		if (upcie_ipc_conform_failed_with(cf, &other.hdr, reply, n, perm_or_nodev, 2)) {
@@ -953,6 +958,79 @@ struct upcie_ipc_conform_check {
 };
 
 /**
+ * DEVICE_MEM_FREE and DEVICE_MEM_EXPORT of a region the client does not have fail with ENOENT,
+ * and, attached to device 0, a DEVICE_MEM_ALLOC with non-zero flags, of zero bytes or of an
+ * alignment that is not a power of two fails with EINVAL; EOPNOTSUPP from a server without device
+ * memory passes each, and a server with no device 0, or one that refuses the attachment, is not
+ * asked to allocate
+ */
+static inline int
+upcie_ipc_conform_device_mem(struct upcie_ipc_conform *cf)
+{
+	static const struct {
+		uint64_t nbytes, align;
+		uint32_t flags;
+	} allocs[] = {{4096, 0, 1}, {0, 0, 0}, {4096, 3, 0}};
+	const uint32_t noent[] = {ENOENT, EOPNOTSUPP}, inval[] = {EINVAL, EOPNOTSUPP};
+	union {
+		uint8_t buf[UPCIE_IPC_MSG_NBYTES_BASE + UPCIE_IPC_ERROR_TEXT_NBYTES];
+		struct upcie_ipc_hdr hdr;
+	} reply;
+	int fds[UPCIE_IPC_RECV_FDS_MAX], nfds = 0, sock, n, ret = -1;
+	struct upcie_ipc_device_mem_export ex;
+	struct upcie_ipc_device_mem mem;
+	struct upcie_ipc_attach attach;
+
+	sock = upcie_ipc_conform_open(cf, 0);
+	if (sock < 0) {
+		return -1;
+	}
+	upcie_ipc_conform_cmd(&mem.hdr, UPCIE_IPC_OP_DEVICE_MEM_FREE, 60, sizeof(mem));
+	mem.region = 0;
+	n = upcie_ipc_conform_request(cf, sock, &mem.hdr, &reply, sizeof(reply));
+	if (upcie_ipc_conform_failed_with(cf, &mem.hdr, &reply.hdr, n, noent, 2)) {
+		goto out;
+	}
+	upcie_ipc_conform_cmd(&ex.hdr, UPCIE_IPC_OP_DEVICE_MEM_EXPORT, 61, sizeof(ex));
+	ex.nbytes = 4096;
+	n = upcie_ipc_conform_request(cf, sock, &ex.hdr, &reply, sizeof(reply));
+	if (upcie_ipc_conform_failed_with(cf, &ex.hdr, &reply.hdr, n, noent, 2)) {
+		goto out;
+	}
+
+	upcie_ipc_conform_cmd(&attach.hdr, UPCIE_IPC_OP_ATTACH, 62, sizeof(attach));
+	n = upcie_ipc_conform_send(sock, &attach, sizeof(attach));
+	if (!n) {
+		n = upcie_ipc_conform_recv_fds(cf, sock, &reply, sizeof(reply), fds, &nfds);
+	}
+	if (upcie_ipc_conform_reply_of(cf, &attach.hdr, &reply.hdr, n)) {
+		goto out;
+	}
+	if (reply.hdr.flags & UPCIE_IPC_HDR_FLAG_ERROR) {
+		ret = 0;
+		goto out;
+	}
+	for (size_t i = 0; i < sizeof(allocs) / sizeof(*allocs); ++i) {
+		upcie_ipc_conform_cmd(&mem.hdr, UPCIE_IPC_OP_DEVICE_MEM_ALLOC, (uint16_t)(63 + i),
+				      sizeof(mem));
+		mem.nbytes = allocs[i].nbytes;
+		mem.align = allocs[i].align;
+		mem.flags = allocs[i].flags;
+		n = upcie_ipc_conform_request(cf, sock, &mem.hdr, &reply, sizeof(reply));
+		if (upcie_ipc_conform_failed_with(cf, &mem.hdr, &reply.hdr, n, inval, 2)) {
+			goto out;
+		}
+	}
+	ret = 0;
+out:
+	for (int i = 0; i < nfds; ++i) {
+		close(fds[i]);
+	}
+	close(sock);
+	return ret;
+}
+
+/**
  * A delegated ATTACH of device 0 that passes the heap passes a memfd of at least heap_nbytes,
  * sealed with F_SEAL_SHRINK, F_SEAL_GROW and F_SEAL_SEAL, as section 6 says; a server with no
  * device 0, or one that refuses the attachment, passes nothing to check
@@ -1049,6 +1127,7 @@ upcie_ipc_conform_checks(size_t *n)
 		{"unattached", upcie_ipc_conform_unattached},
 		{"observer", upcie_ipc_conform_observer},
 		{"heap_sealed", upcie_ipc_conform_heap_sealed},
+		{"device_mem", upcie_ipc_conform_device_mem},
 		{"posted_other_operation", upcie_ipc_conform_posted_other_operation},
 		{"posted_before_version", upcie_ipc_conform_posted_before_version},
 	};

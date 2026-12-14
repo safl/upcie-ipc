@@ -43,9 +43,13 @@ of sections 3 to 7 that a client can observe without a device or a domain: how
 the server settles the version, the states of a connection, malformed and
 posted messages, and the statuses of commands that are short, of an unknown
 operation, or about a device that the server does not have or that the client
-is not attached to. `include/upcie/upcie_ipc_conform.h` does not check an
-operation on a device the client is attached to, the notices of section 7, or
-a domain's commands. `upcie conform <socket>` runs the checks of
+is not attached to. `include/upcie/upcie_ipc_conform.h` also checks that
+`UPCIE_IPC_OP_DEVICE_MEM_FREE` and `UPCIE_IPC_OP_DEVICE_MEM_EXPORT` of a
+region the client does not have fail, and that `UPCIE_IPC_OP_DEVICE_MEM_ALLOC`
+with arguments that no allocation satisfies fails, on device 0 when the server
+attaches the client to device 0. `include/upcie/upcie_ipc_conform.h` checks no
+other operation on a device the client is attached to, nor the notices of
+section 7, nor a domain's commands. `upcie conform <socket>` runs the checks of
 `include/upcie/upcie_ipc_conform.h` against the server listening at the
 socket.
 
