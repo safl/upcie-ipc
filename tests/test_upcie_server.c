@@ -947,6 +947,7 @@ test_an_export_is_checked(void)
 	srv.ndevs = 1;
 	conn->arranged = 1;
 	conn->devs = 1;
+	conn->aspaces[0] = 0;
 	conn->fds_max = UPCIE_IPC_FDS_MAX;
 
 	n = upcie_server_dispatch(&srv, conn, &ex.hdr, NULL, 0, reply_fds, &reply_nfds);
@@ -1009,6 +1010,7 @@ test_a_failed_device_is_detached(void)
 	srv.devs[0].status.flags = UPCIE_IPC_DEV_FLAG_FAILED;
 	conn->arranged = 1;
 	conn->devs = 1;
+	conn->aspaces[0] = 0;
 	conn->fds_max = UPCIE_IPC_FDS_MAX;
 	n = upcie_server_dispatch(&srv, conn, &detach, NULL, 0, reply_fds, &reply_nfds);
 	upcie_server_term(&srv);
@@ -2281,6 +2283,7 @@ test_a_heap_without_an_iommu_translates_per_granule(void)
 	srv.ndevs = 1;
 	srv.conns[0].arranged = 1;
 	srv.conns[0].devs = 1;
+	srv.conns[0].aspaces[0] = 0;
 
 	n = heap_op(&srv, UPCIE_IPC_OP_HEAP_ALLOC, 3 * GRANULE_NBYTES, &offset, &region);
 	if ((n < 0) || (offset >= GRANULE_NBYTES)) {
@@ -2356,6 +2359,7 @@ test_the_domain_allocates_the_heap(void)
 	srv.ndevs = 1;
 	srv.conns[0].arranged = 1;
 	srv.conns[0].devs = 1;
+	srv.conns[0].aspaces[0] = 0;
 	srv.domain.arg = &g;
 	srv.domain.heap_alloc = granule_alloc;
 

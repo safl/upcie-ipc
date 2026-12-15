@@ -241,6 +241,9 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 #define UPCIE_SERVER_RING_NSLOTS 256   ///< A ring's entries when the client leaves it to the server
 #define UPCIE_SERVER_RING_NSLOTS_MAX 4096 ///< A ring's slots at most, unless the domain says
 #define UPCIE_SERVER_ASPACES_MAX (UPCIE_SERVER_CONNS_MAX + 1) ///< One per client and the base's
+/** In conn->aspaces[], a device that the client is not attached to */
+#define UPCIE_SERVER_ASPACE_NONE UINT8_MAX
+UPCIE_STATIC_ASSERT(UPCIE_SERVER_ASPACES_MAX <= UPCIE_SERVER_ASPACE_NONE, "aspaces")
 #define UPCIE_SERVER_ASPACE_HEAP \
 	0x1U ///< The address space holds the heap where its description says
 /** The device's addresses in it reach the bus untranslated by an IOMMU, as a GPU's without one */
@@ -1304,40 +1307,34 @@ upcie_server_region_set(struct upcie_server_conn *conn, struct upcie_server_map 
 }
 
 /**
- * Hold the region a request names, and give the address of its range
- *
- * Called by the domain's taker, without the base's lock, for each range a
- * request names, on a copy of the request; and by the domain for memory the
- * device uses outside requests, as under a queue it created for the client. A
- * held region cannot be unmapped or freed until upcie_server_region_put(),
- * and its memory outlives the client's connection.
- *
- * @param conn The client
- * @param buf The range, as the request names it
- * @param access UPCIE_IPC_DMA_MAP_FLAG_WRITE when the device writes the range,
- *               UPCIE_IPC_DMA_MAP_FLAG_READ when it reads it, or both
- * @param iova Set to the range's address in the address space, when the
- *             mapping is contiguous there; when (*held)->desc_offset is not
- *             UPCIE_IPC_DMA_MAP_NO_DESC, the domain translates the range
- *             itself. A heap allocation in a heap without an IOMMU is
- *             translated from the server's own table of the heap's addresses,
- *             and a report by physical addresses from the addresses it gave
- * @param held Set to the region held, for upcie_server_region_put(); for a
- *             mapping, (*held)->dev_index names the device it was made for,
- *             which a domain whose devices do not share the address space
- *             checks
- *
- * @return 0 on success, with the region held; -ESTALE when the handle names no
- *         current mapping of the client, -EFAULT when the range is empty,
- *         lies outside the mapping or wraps around, -EACCES when the mapping
- *         does not allow the access, -EOPNOTSUPP when the range lies in a
- *         heap without an IOMMU, or in a report by physical addresses, and
- *         the device does not reach it at one address; on error nothing is
- *         held
+ * Whether the client's attachment to the device dev_index reaches the region
+ * map: a heap allocation in every address space that holds the heap, and any
+ * other region in the address space it was mapped, reported or entered in
  */
 static inline int
-upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_ring_buf *buf,
-			uint32_t access, uint64_t *iova, struct upcie_server_map **held)
+upcie_server_region_reaches(const struct upcie_server *srv, const struct upcie_server_conn *conn,
+			    const struct upcie_server_map *map, uint32_t dev_index)
+{
+	const uint8_t aspace = conn->aspaces[dev_index];
+
+	if (aspace == UPCIE_SERVER_ASPACE_NONE) {
+		return 0;
+	}
+	if (map->status.kind == UPCIE_IPC_MAP_KIND_HEAP) {
+		return (srv->aspace_flags[aspace] & UPCIE_SERVER_ASPACE_HEAP) != 0;
+	}
+
+	return map->status.aspace == aspace;
+}
+
+/**
+ * upcie_server_region_get(), and, when srv is not NULL, -EXDEV for a region
+ * that the client's attachment to the device dev_index does not reach
+ */
+static inline int
+upcie_server_region_hold(const struct upcie_server *srv, struct upcie_server_conn *conn,
+			 uint32_t dev_index, const struct upcie_ipc_ring_buf *buf, uint32_t access,
+			 uint64_t *iova, struct upcie_server_map **held)
 {
 	uint64_t index = buf->region & UINT32_MAX, gen = buf->region >> 32;
 	struct upcie_server_map *map;
@@ -1357,6 +1354,10 @@ upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_r
 	} while (!__atomic_compare_exchange_n(&map->region_state, &state, state + 1, 0,
 					      __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE));
 
+	if (srv && !upcie_server_region_reaches(srv, conn, map, dev_index)) {
+		__atomic_fetch_sub(&map->region_state, 1, __ATOMIC_RELEASE);
+		return -EXDEV;
+	}
 	if (!buf->nbytes || (buf->offset >= map->status.nbytes) ||
 	    (buf->nbytes > map->status.nbytes - buf->offset)) {
 		__atomic_fetch_sub(&map->region_state, 1, __ATOMIC_RELEASE);
@@ -1403,9 +1404,89 @@ upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_r
 }
 
 /**
- * Let go of a region held by upcie_server_region_get(), once the device has
- * completed the request, and before upcie_server_channel_publish() makes the
- * request's completion visible, so that a client that has reaped it can unmap
+ * Hold the region a request names, and give the address of its range
+ *
+ * Called by the domain's taker, without the base's lock, for each range a
+ * request names, on a copy of the request; and by the domain for memory the
+ * device uses outside requests, as under a queue it created for the client. A
+ * held region cannot be unmapped or freed until upcie_server_region_put(),
+ * and its memory outlives the client's connection.
+ *
+ * It does not check that the device the domain gives the address to reaches
+ * the region. A domain whose clients reach more than one address space MUST
+ * use upcie_server_region_get_dev() instead.
+ *
+ * @param conn The client
+ * @param buf The range, as the request names it
+ * @param access UPCIE_IPC_DMA_MAP_FLAG_WRITE when the device writes the range,
+ *               UPCIE_IPC_DMA_MAP_FLAG_READ when it reads it, or both
+ * @param iova Set to the range's address in the address space, when the
+ *             mapping is contiguous there; when (*held)->desc_offset is not
+ *             UPCIE_IPC_DMA_MAP_NO_DESC, the domain translates the range
+ *             itself. A heap allocation in a heap without an IOMMU is
+ *             translated from the server's own table of the heap's addresses,
+ *             and a report by physical addresses from the addresses it gave
+ * @param held Set to the region held, for upcie_server_region_put(); for a
+ *             mapping, (*held)->dev_index names the device it was made for
+ *
+ * @return 0 on success, with the region held; -ESTALE when the handle names no
+ *         current mapping of the client, -EFAULT when the range is empty,
+ *         lies outside the mapping or wraps around, -EACCES when the mapping
+ *         does not allow the access, -EOPNOTSUPP when the range lies in a
+ *         heap without an IOMMU, or in a report by physical addresses, and
+ *         the device does not reach it at one address; on error nothing is
+ *         held
+ */
+static inline int
+upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_ring_buf *buf,
+			uint32_t access, uint64_t *iova, struct upcie_server_map **held)
+{
+	return upcie_server_region_hold(NULL, conn, 0, buf, access, iova, held);
+}
+
+/**
+ * Hold the region a request for the device dev_index names, and give the
+ * address of its range, as upcie_server_region_get() does, once the client's
+ * attachment to that device reaches the region
+ *
+ * A mapping and a reported mapping lie in the address space of the attachment
+ * whose device their command named, a heap allocation in every address space
+ * that holds the heap, and a region the domain entered in the address space
+ * it gave upcie_server_region_enter(). Devices that the client is attached to
+ * in one address space reach the same regions of the client, and a device that
+ * the client is not attached to reaches none.
+ *
+ * @param srv The server
+ * @param conn The client
+ * @param dev_index The device the domain gives the address to, as a channel's
+ *                  ch->dev_index
+ * @param buf The range, as the request names it
+ * @param access As for upcie_server_region_get()
+ * @param iova As for upcie_server_region_get()
+ * @param held As for upcie_server_region_get()
+ *
+ * @return 0 on success, with the region held; -EXDEV when the client is not
+ *         attached to the device dev_index or the attachment does not reach
+ *         the region; otherwise as upcie_server_region_get(); on error nothing
+ *         is held
+ */
+static inline int
+upcie_server_region_get_dev(const struct upcie_server *srv, struct upcie_server_conn *conn,
+			    uint32_t dev_index, const struct upcie_ipc_ring_buf *buf,
+			    uint32_t access, uint64_t *iova, struct upcie_server_map **held)
+{
+	if (dev_index >= UPCIE_SERVER_DEVS_MAX) {
+		return -EXDEV;
+	}
+
+	return upcie_server_region_hold(srv, conn, dev_index, buf, access, iova, held);
+}
+
+/**
+ * Let go of a region held by upcie_server_region_get() or
+ * upcie_server_region_get_dev(), once the device has completed the request,
+ * and before upcie_server_channel_publish() makes the request's completion
+ * visible, so that a client that has reaped it can unmap
  */
 static inline void
 upcie_server_region_put(struct upcie_server_map *held)
@@ -2308,6 +2389,7 @@ upcie_server_adopt(struct upcie_server *srv, int sock)
 		}
 	}
 	memset(conn, 0, sizeof(*conn));
+	memset(conn->aspaces, UPCIE_SERVER_ASPACE_NONE, sizeof(conn->aspaces));
 	conn->maps = maps;
 	conn->nmaps = maps ? srv->maps_max : 0;
 	conn->sock = sock;
@@ -3190,7 +3272,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 							      : UPCIE_IPC_ARRANGEMENT_DELEGATED);
 
 			if (err) {
-				conn->aspaces[cmd.dev_index] = 0;
+				conn->aspaces[cmd.dev_index] = UPCIE_SERVER_ASPACE_NONE;
 				return err;
 			}
 		}
@@ -3239,7 +3321,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			}
 		}
 		conn->devs &= ~(1ULL << cmd.dev_index);
-		conn->aspaces[cmd.dev_index] = 0;
+		conn->aspaces[cmd.dev_index] = UPCIE_SERVER_ASPACE_NONE;
 		return sizeof(*msg);
 
 	case UPCIE_IPC_OP_HEAP_ALLOC:

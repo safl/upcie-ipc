@@ -1632,6 +1632,8 @@ device:
 
 * `ESTALE`: a region handle names no current region of the client.
 * `EFAULT`: a range is empty, lies outside its region, or wraps around.
+* `EXDEV`: a region lies in no address space that the request's device
+  reaches through the client's attachment.
 * `EACCES`: the request would have the device write a region that does not
   allow writes, or read one that does not allow reads.
 * `EPERM`: the domain does not let the client make the request.
@@ -1668,8 +1670,18 @@ A request, and a command of a domain, names memory by
 `struct upcie_ipc_ring_buf`: a region handle, an offset in the region and a
 length, never by address. Before the server gives the device an address in a
 region, the server MUST check that the handle names a current region of the
-client, and that the range is not empty, lies within the region and does not
-wrap around.
+client, that the region lies in an address space that the device reaches
+through the client's attachment, and that the range is not empty, lies within
+the region and does not wrap around. The device of a request is the device
+that the request's channel was created for, and the device of a command of a
+domain is the device that the command's `dev_index` names. A mapping, and a
+mapping that the client reported, lies in the address space of the client's
+attachment to the device that the mapping's command named. An allocation from
+the heap lies in every address space that holds the heap. Memory of the
+server's own lies in the address space where the server's domain put the
+memory. Devices that the client is attached to in one address space therefore
+reach the same regions of the client, and a device that the client is not
+attached to reaches none.
 
 A region is held while the device can reach it. A request holds the regions
 that the request names from when the server takes the request until the device

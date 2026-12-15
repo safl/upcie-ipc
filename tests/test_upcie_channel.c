@@ -2291,6 +2291,7 @@ test_a_mediated_client_gets_no_physical_address(void)
 						   .dma_unmap = test_dma_unmap};
 	srv.conns[0].arranged = 1;
 	srv.conns[0].devs = 1;
+	srv.conns[0].aspaces[0] = 0;
 
 	// A mapper that does not pin maps no memfd of a mediated client, nor one
 	// that claims to be a dma-buf
@@ -2373,6 +2374,7 @@ test_dma_map_arguments_are_checked(void)
 						   .dma_unmap = test_dma_unmap};
 	srv.conns[0].arranged = 1;
 	srv.conns[0].devs = 1;
+	srv.conns[0].aspaces[0] = 0;
 
 	g_dma_map_calls = 0;
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -2433,6 +2435,7 @@ test_dma_map_needs_the_device_and_its_policy(void)
 	srv.ndevs = 2;
 	srv.conns[0].arranged = 1;
 	srv.conns[0].devs = 1;
+	srv.conns[0].aspaces[0] = 0;
 	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_NONE;
 	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
 	srv.ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
@@ -2533,6 +2536,7 @@ test_the_domain_holds_and_enters_regions(void)
 	srv.ndevs = 1;
 	srv.conns[0].arranged = 1;
 	srv.conns[0].devs = 1;
+	srv.conns[0].aspaces[0] = 0;
 	srv.heap = &heap;
 	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_NONE;
 	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
@@ -2720,6 +2724,7 @@ test_the_domain_holds_and_enters_regions(void)
 	}
 	srv.conns[0].arranged = 1;
 	srv.conns[0].devs = 1;
+	srv.conns[0].aspaces[0] = 0;
 	if (upcie_server_dispatch(&srv, conn, &alloc.hdr, NULL, 0, reply_fds, &reply_nfds) < 0) {
 		printf("# FAILED: the heap after the release\n");
 		close(sv2[1]);
@@ -3351,6 +3356,201 @@ out:
 	return ret;
 }
 
+/** Put a client's attachment to device 1 in the address space g_reach_aspace */
+static uint8_t g_reach_aspace;
+
+static int
+reach_attach(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, uint32_t dev_index,
+	     uint8_t UPCIE_UNUSED(arrangement))
+{
+	if (dev_index == 4) {
+		upcie_server_conn_aspace(g_aspace_srv, conn, 4, g_reach_aspace);
+		return -EPERM;
+	}
+
+	return (dev_index == 1) ? upcie_server_conn_aspace(g_aspace_srv, conn, 1, g_reach_aspace)
+				: 0;
+}
+
+/**
+ * upcie_server_region_get_dev() gives a device only the regions that the
+ * client's attachment to it reaches: a mapping, a reported mapping and memory
+ * the domain entered in the attachment's address space, which devices sharing
+ * it reach too, and the heap in every address space that holds it. Device 0
+ * and device 2 share address space 0, the client's attachment to device 1 is
+ * in an address space of the device's own, and device 3 is in one that holds
+ * the heap. The domain refuses the attachment to device 4 after putting it in
+ * device 1's address space. A device that the client is not attached to, or
+ * has detached from, reaches none
+ */
+static int
+test_a_region_reaches_only_its_address_space(void)
+{
+	static struct upcie_server srv;
+	static struct dmamem dmem;
+	static struct dmamem_heap heap;
+	struct upcie_ipc_attach attach = {0};
+	struct upcie_server_conn *a;
+	struct upcie_server_map *held;
+	struct upcie_ipc_dma_map m0 = {.flags = UPCIE_IPC_DMA_MAP_FLAG_READ,
+				       .address = 0x40000000,
+				       .size = 4096,
+				       .page_size = 4096,
+				       .argsz = sizeof(m0) - sizeof(m0.hdr)};
+	struct upcie_ipc_dma_map m1 = m0;
+	struct upcie_ipc_map_report r0 = {
+		.kind = UPCIE_IPC_MAP_KIND_HOST, .iova = 0x50000000, .nbytes = 4096};
+	struct upcie_ipc_heap_alloc h = {.nbytes = 4096};
+	uint64_t e1 = 0, iova;
+	uint8_t heaped = 0;
+	int sv[2] = {-1, -1}, fd, ret = -1;
+
+	fd = memfd_create("upcie-test-reach", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, 4096) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0]) ||
+	    dmamem_from_memfd(&dmem, NULL, SERVER_HEAP_NBYTES, 4096) ||
+	    dmamem_heap_init(&heap, &dmem, 4096)) {
+		return -1;
+	}
+	a = &srv.conns[0];
+	a->fds_max = UPCIE_IPC_FDS_MAX;
+	g_aspace_srv = &srv;
+	srv.heap = &heap;
+	srv.ndevs = 5;
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	srv.aspace_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = va_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	srv.domain.attach = reach_attach;
+	if (upcie_server_aspace_add(&srv, UPCIE_IPC_ASPACE_KIND_DEVICE, UPCIE_IPC_IOVA_POLICY_VA,
+				    0, 0, &g_reach_aspace) ||
+	    upcie_server_aspace_add(&srv, UPCIE_IPC_ASPACE_KIND_IOMMUFD, UPCIE_IPC_IOVA_POLICY_VA,
+				    7, UPCIE_SERVER_ASPACE_HEAP, &heaped) ||
+	    upcie_server_dev_aspace(&srv, 3, heaped)) {
+		printf("# FAILED: adding address spaces\n");
+		goto out;
+	}
+	for (uint16_t d = 0; d < 4; ++d) {
+		if (conn_attach(&srv, a, d, &attach) < 0) {
+			printf("# FAILED: attach to device %u\n", d);
+			goto out;
+		}
+	}
+	if (conn_attach(&srv, a, 4, &attach) != -EPERM) {
+		printf("# FAILED: the domain refuses the attachment to device 4\n");
+		goto out;
+	}
+	if ((a->aspaces[1] != g_reach_aspace) || srv.devs[1].status.aspace) {
+		printf("# FAILED: device 1's attachment is not in an address space of its own\n");
+		goto out;
+	}
+	if ((conn_cmd(&srv, a, &m0.hdr, UPCIE_IPC_OP_DMA_MAP, sizeof(m0), 0, fd) < 0) ||
+	    (conn_cmd(&srv, a, &m1.hdr, UPCIE_IPC_OP_DMA_MAP, sizeof(m1), 1, fd) < 0) ||
+	    (conn_cmd(&srv, a, &r0.hdr, UPCIE_IPC_OP_MAP_REPORT, sizeof(r0), 0, -1) < 0) ||
+	    (conn_cmd(&srv, a, &h.hdr, UPCIE_IPC_OP_HEAP_ALLOC, sizeof(h), 0, -1) < 0) ||
+	    upcie_server_region_enter(&srv, a, g_reach_aspace, 0x60000000, 4096,
+				      UPCIE_IPC_DMA_MAP_NO_DESC, UPCIE_IPC_DMA_MAP_FLAG_READ,
+				      &e1)) {
+		printf("# FAILED: map, report, allocate from the heap, and enter\n");
+		goto out;
+	}
+
+	{
+		const struct {
+			uint64_t region;
+			int err[4];
+		} cases[] = {
+			{m0.region, {0, -EXDEV, 0, -EXDEV}},
+			{m1.region, {-EXDEV, 0, -EXDEV, -EXDEV}},
+			{r0.region, {0, -EXDEV, 0, -EXDEV}},
+			{h.region, {0, -EXDEV, 0, 0}},
+			{e1, {-EXDEV, 0, -EXDEV, -EXDEV}},
+		};
+		const uint32_t unattached[] = {4, 10, UPCIE_SERVER_DEVS_MAX - 1,
+					       UPCIE_SERVER_DEVS_MAX};
+
+		for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+			const struct upcie_ipc_ring_buf buf = {.region = cases[i].region,
+							       .nbytes = 4096};
+
+			for (uint32_t d = 0; d < 4; ++d) {
+				int err = upcie_server_region_get_dev(&srv, a, d, &buf,
+								      UPCIE_IPC_DMA_MAP_FLAG_READ,
+								      &iova, &held);
+
+				if (!err) {
+					upcie_server_region_put(held);
+				}
+				if (err != cases[i].err[d]) {
+					printf("# FAILED: case %zu, device %u; err(%d)\n", i, d,
+					       err);
+					goto out;
+				}
+			}
+			for (size_t n = 0; n < sizeof(unattached) / sizeof(*unattached); ++n) {
+				if (upcie_server_region_get_dev(&srv, a, unattached[n], &buf,
+								UPCIE_IPC_DMA_MAP_FLAG_READ, &iova,
+								&held) != -EXDEV) {
+					printf("# FAILED: case %zu, device index %u\n", i,
+					       unattached[n]);
+					goto out;
+				}
+			}
+		}
+		for (uint16_t d = 1; d <= 2; ++d) {
+			struct upcie_ipc_hdr detach = {0};
+
+			if (conn_cmd(&srv, a, &detach, UPCIE_IPC_OP_DETACH, sizeof(detach), d,
+				     -1) < 0) {
+				printf("# FAILED: detach from device %u\n", d);
+				goto out;
+			}
+		}
+		for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+			const struct upcie_ipc_ring_buf buf = {.region = cases[i].region,
+							       .nbytes = 4096};
+
+			for (uint32_t d = 1; d <= 2; ++d) {
+				if (upcie_server_region_get_dev(&srv, a, d, &buf,
+								UPCIE_IPC_DMA_MAP_FLAG_READ, &iova,
+								&held) != -EXDEV) {
+					printf("# FAILED: case %zu, detached device %u\n", i, d);
+					goto out;
+				}
+			}
+		}
+	}
+	// A refusal holds nothing, and upcie_server_region_get() checks no device
+	for (uint32_t i = 0; i < a->maps_hi; ++i) {
+		if (a->maps[i].region_state & UPCIE_SERVER_REGION_HELD_MASK) {
+			printf("# FAILED: region %u is held\n", i);
+			goto out;
+		}
+	}
+	{
+		const struct upcie_ipc_ring_buf buf = {.region = m1.region, .nbytes = 4096};
+
+		if (upcie_server_region_get(a, &buf, UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held)) {
+			printf("# FAILED: upcie_server_region_get()\n");
+			goto out;
+		}
+		upcie_server_region_put(held);
+	}
+	ret = 0;
+out:
+	if (a->sock >= 0) {
+		upcie_server_release(&srv, a);
+	}
+	close(sv[1]);
+	close(fd);
+	close(srv.aspace_fd);
+	upcie_server_term(&srv);
+	dmamem_heap_term(&heap);
+	dmamem_destroy(&dmem);
+	return ret;
+}
+
 static int
 early_open(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch),
 	   struct upcie_ipc_channel_info *UPCIE_UNUSED(msg), size_t UPCIE_UNUSED(room))
@@ -3647,6 +3847,7 @@ test_a_stopped_device_frees_the_memory(void)
 	conn = &srv.conns[0];
 	other = &srv.conns[1];
 	conn->devs = 1;
+	conn->aspaces[0] = 0;
 	map = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HOST_FD, 0x100000, 4096);
 	if (!map) {
 		goto out;
@@ -3683,6 +3884,7 @@ test_a_stopped_device_frees_the_memory(void)
 	// that could not attach to it
 	srv.conns[2].sock = sv2[1];
 	srv.conns[2].devs = 1;
+	srv.conns[2].aspaces[0] = 0;
 	reset.nbytes = sizeof(reset);
 	if ((upcie_server_dispatch(&srv, other, &reset, NULL, 0, reply_fds, &reply_nfds) < 0) ||
 	    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
@@ -3754,6 +3956,7 @@ test_a_stopped_device_frees_the_memory(void)
 		}
 		third = &srv.conns[0];
 		third->devs = 1;
+		third->aspaces[0] = 0;
 		map = upcie_server_map_add(third, UPCIE_IPC_MAP_KIND_HOST_FD, 0x300000, 4096);
 		named.region = upcie_server_region_set(third, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
 		if (upcie_server_region_get(third, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
@@ -3782,6 +3985,7 @@ test_a_stopped_device_frees_the_memory(void)
 		}
 		fourth = &srv.conns[0];
 		fourth->devs = 1;
+		fourth->aspaces[0] = 0;
 		map = upcie_server_map_add(fourth, UPCIE_IPC_MAP_KIND_HOST_FD, 0x400000, 4096);
 		named.region = upcie_server_region_set(fourth, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
 		if (upcie_server_region_get(fourth, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
@@ -3819,6 +4023,7 @@ test_a_stopped_device_frees_the_memory(void)
 		g_stop_err = -EIO;
 		g_failed_unmaps = 0;
 		other->devs = 1;
+		other->aspaces[0] = 0;
 		map = upcie_server_map_add(other, UPCIE_IPC_MAP_KIND_HOST_FD, 0x200000, 4096);
 		named.region = upcie_server_region_set(other, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
 		if (upcie_server_region_get(other, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
@@ -4401,6 +4606,7 @@ test_a_failed_release_stops_the_device(void)
 			conn = (srv.conns[c].sock == sv[0]) ? &srv.conns[c] : conn;
 		}
 		conn->devs = 1;
+		conn->aspaces[0] = 0;
 		map = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HOST_FD, 0x100000, 4096);
 		if (!map) {
 			goto out;
@@ -5107,6 +5313,7 @@ test_an_answer_given_later_acts_as_one_given_at_once(void)
 	conn = &srv.conns[0];
 	conn->fds_max = UPCIE_IPC_FDS_MAX;
 	conn->devs = 1;
+	conn->aspaces[0] = 0;
 	if (upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) <
 	    0) {
 		goto out;
@@ -5258,6 +5465,7 @@ test_a_device_the_server_opened_serves_itself(void)
 	}
 	conn = &srv.conns[0];
 	conn->devs = 1;
+	conn->aspaces[0] = 0;
 
 	if ((upcie_server_dev_add(&srv, &dev) != 0) || (srv.ndevs != 1) ||
 	    (srv.devs[0].device != &dev) || strcmp(srv.devs[0].status.bdf, dev.func.bdf) ||
@@ -5526,6 +5734,8 @@ main(void)
 		{"mediated_needs_a_pin_limit", test_mediated_needs_a_pin_limit},
 		{"address_spaces_of_attachments_and_devices",
 		 test_address_spaces_of_attachments_and_devices},
+		{"a_region_reaches_only_its_address_space",
+		 test_a_region_reaches_only_its_address_space},
 		{"a_delegated_client_lets_the_server_choose",
 		 test_a_delegated_client_lets_the_server_choose},
 		{"a_late_put_outlives_the_client", test_a_late_put_outlives_the_client},
