@@ -3854,6 +3854,129 @@ out:
 	return ret;
 }
 
+/**
+ * The end of the server and a client kept by its release, whose devices could
+ * not be stopped, with a channel and a mapping in an address space that the
+ * domain gave the attachment. A client whose release failed is released: its
+ * channel and region table are freed, its mapping is left in place, and
+ * released removes the address space. A client kept for a region held, whose
+ * hold is put or not, stays as it is: its channel, its region table and its
+ * address space stay, and released is not called. A client that
+ * upcie_server_reclaim() ended before is not there to end
+ */
+static int
+test_a_kept_client_at_the_end_of_the_server(void)
+{
+	static struct upcie_server srv;
+
+	for (int kind = 0; kind < 4; ++kind) {
+		const int stranded = (kind == 0), put = (kind >= 2), reclaim = (kind == 3);
+		const int left = !stranded && !reclaim;
+		struct upcie_ipc_channel_info cmd = {.hdr = {.op = UPCIE_IPC_OP_CHANNEL_CREATE}};
+		struct upcie_ipc_dma_map map = {.flags = UPCIE_IPC_DMA_MAP_FLAG_READ,
+						.address = 0x40000000,
+						.size = 4096,
+						.page_size = 4096,
+						.argsz = sizeof(map) - sizeof(map.hdr)};
+		struct upcie_ipc_attach attach = {0};
+		struct upcie_server_map *hold = NULL;
+		struct upcie_server_channel *ch;
+		struct upcie_server_conn *a;
+		int reply_fds[UPCIE_IPC_FDS_MAX];
+		uint32_t reply_nfds = 0, unmaps;
+		int sv[2], fd, ended, err = 0;
+		uint64_t iova;
+		uint8_t own;
+
+		fd = memfd_create("upcie-test-kept", MFD_CLOEXEC);
+		if ((fd < 0) || ftruncate(fd, 4096) || upcie_server_init(&srv) ||
+		    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+		    upcie_server_adopt(&srv, sv[0])) {
+			return -1;
+		}
+		a = &srv.conns[0];
+		a->fds_max = UPCIE_IPC_FDS_MAX;
+		g_aspace_srv = &srv;
+		g_released = g_aspaces_removed = 0;
+		g_kept_release_err = stranded ? -EIO : 0;
+		srv.ndevs = 1;
+		// Bus Master Enable cannot be cleared, so the device is not stopped
+		srv.pci_sysfs = "/nonexistent/upcie-test-sysfs";
+		srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+		srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+		srv.ops = (struct upcie_server_aspace_ops){.dma_map = va_dma_map,
+							   .dma_unmap = test_dma_unmap};
+		srv.domain = (struct upcie_server_domain){
+			.attach = aspace_per_client,
+			.release = kept_release,
+			.released = aspace_released,
+			.sq_slot_nbytes = sizeof(struct req),
+			.cq_slot_nbytes = sizeof(struct cpl),
+			.channel_open = early_open,
+			.channel_close = early_close,
+		};
+		if ((conn_attach(&srv, a, 0, &attach) < 0) || !attach.aspace ||
+		    (conn_cmd(&srv, a, &map.hdr, UPCIE_IPC_OP_DMA_MAP, sizeof(map), 0, fd) < 0) ||
+		    (upcie_server_channel_create(&srv, a, &cmd, sizeof(cmd), reply_fds,
+						 &reply_nfds) < 0)) {
+			printf("# FAILED: attach, map, and create a channel\n");
+			err = -1;
+		}
+		for (uint32_t i = 0; i < reply_nfds; ++i) {
+			close(reply_fds[i]);
+		}
+		own = attach.aspace;
+		ch = a->channels[0];
+		if (!err && !stranded &&
+		    upcie_server_region_get(
+			    a, &(struct upcie_ipc_ring_buf){.region = map.region, .nbytes = 16},
+			    UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &hold)) {
+			printf("# FAILED: hold the mapping\n");
+			err = -1;
+		}
+		if (!err) {
+			upcie_server_release(&srv, a);
+			if (!a->kept || (a->stranded != stranded) || g_released) {
+				printf("# FAILED: kind(%d) the client was not kept\n", kind);
+				err = -1;
+			}
+		}
+		if (!err && put) {
+			upcie_server_region_put(hold);
+		}
+		if (!err && reclaim && (upcie_server_reclaim(&srv) != 1)) {
+			printf("# FAILED: the reclaim\n");
+			err = -1;
+		}
+		pthread_mutex_lock(&g_dom.lock);
+		unmaps = g_dom.counts.unmaps;
+		pthread_mutex_unlock(&g_dom.lock);
+		close(sv[1]);
+		close(fd);
+		upcie_server_term(&srv);
+		if (err) {
+			return -1;
+		}
+		ended = !a->maps && !a->channels[0] && !a->kept;
+		if ((ended == left) || (g_released != (uint32_t)!left) ||
+		    (g_aspaces_removed != (uint32_t)!left) || (!srv.aspaces[own].kind != !left) ||
+		    (g_dom.counts.unmaps != unmaps)) {
+			printf("# FAILED: kind(%d) at the end; ended(%d) released(%u) removed(%u) "
+			       "unmaps(%u)\n",
+			       kind, ended, g_released, g_aspaces_removed,
+			       g_dom.counts.unmaps - unmaps);
+			return -1;
+		}
+		if (left) {
+			// upcie_server_term() left the channel and the region table allocated
+			upcie_server_channel_free(ch);
+			free(a->maps);
+		}
+	}
+
+	return 0;
+}
+
 static int g_term_peer = -1;   ///< The client's end, which term_release() reads
 static int g_term_saw_eof;     ///< term_release() found the client's end at its end
 
@@ -5902,6 +6025,8 @@ main(void)
 		{"a_late_put_outlives_the_client", test_a_late_put_outlives_the_client},
 		{"a_stranded_client_ends_once_its_device_is_removed",
 		 test_a_stranded_client_ends_once_its_device_is_removed},
+		{"a_kept_client_at_the_end_of_the_server",
+		 test_a_kept_client_at_the_end_of_the_server},
 		{"a_peers_descriptors_go_to_fd_close", test_a_peers_descriptors_go_to_fd_close},
 		{"more_descriptors_than_agreed_end_the_connection",
 		 test_more_descriptors_than_agreed_end_the_connection},

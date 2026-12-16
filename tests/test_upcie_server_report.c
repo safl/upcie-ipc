@@ -454,6 +454,60 @@ out:
 	return ret;
 }
 
+static int
+failing_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn))
+{
+	return -EIO;
+}
+
+static int
+failing_stop(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+	     uint32_t UPCIE_UNUSED(dev_index))
+{
+	return -EIO;
+}
+
+/**
+ * A client whose release and stop failed keeps its report by physical
+ * addresses until the server ends, which frees the report's addresses with the
+ * region table; the leak check of ASan sees them otherwise
+ */
+static int
+test_a_stranded_report_ends_with_the_server(void)
+{
+	const uint64_t pages[1] = {0x200000};
+	struct report_test *rt = &g_rt;
+	struct upcie_server_conn *sconn;
+	struct upcie_ipc_conn conn;
+	struct paged_report pr;
+	int stranded;
+
+	sconn = rt_open(rt, &conn, UPCIE_IPC_ASPACE_KIND_NONE);
+	if (!sconn) {
+		return -1;
+	}
+	// Bus Master Enable cannot be cleared either
+	rt->srv.pci_sysfs = "/nonexistent/upcie-test-sysfs";
+	rt->srv.devs[0].device = NULL;
+	rt->srv.domain.release = failing_release;
+	rt->srv.domain.stop = failing_stop;
+	if (report_pages(&conn, &pr, 4096, 4096, pages, 1, UPCIE_IPC_MAP_KIND_HOST)) {
+		printf("# FAILED: a report by physical addresses\n");
+		rt_close(rt, &conn);
+		return -1;
+	}
+	upcie_server_disconnect_local(&rt->srv, &conn);
+	stranded = sconn->stranded;
+	upcie_server_term(&rt->srv);
+	if (!stranded || sconn->maps) {
+		printf("# FAILED: the stranded client; stranded(%d) maps(%p)\n", stranded,
+		       (void *)sconn->maps);
+		return -1;
+	}
+
+	return 0;
+}
+
 int
 main(void)
 {
@@ -467,6 +521,8 @@ main(void)
 		{"a_removal_takes_the_report_of_its_address_space",
 		 test_a_removal_takes_the_report_of_its_address_space},
 		{"reports_are_checked", test_reports_are_checked},
+		{"a_stranded_report_ends_with_the_server",
+		 test_a_stranded_report_ends_with_the_server},
 	};
 	int nfailed = 0;
 

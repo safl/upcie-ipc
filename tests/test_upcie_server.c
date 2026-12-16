@@ -3786,6 +3786,7 @@ struct devmem {
 	uint32_t nreleases;             ///< Calls of devmem_release
 	uint32_t nfrees_at_release;     ///< nfrees when devmem_release was called
 	uint32_t nreleased;             ///< Calls of devmem_released
+	uint32_t nstops;                ///< Calls of devmem_stop
 	uint32_t ndetaches;             ///< Calls of devmem_detach
 	uint32_t nresets;               ///< Resets the domain made
 	uint8_t own_aspace;             ///< Where devmem_attach_own puts the attachment
@@ -3902,6 +3903,8 @@ devmem_stop(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
 	    uint32_t UPCIE_UNUSED(dev_index))
 {
 	struct devmem *dm = arg;
+
+	dm->nstops += 1;
 
 	return dm->stop_err;
 }
@@ -5104,6 +5107,12 @@ test_device_memory_at_the_release(void)
 		return -1;
 	}
 	upcie_server_term(&dm->srv);
+	if (dm->nfrees || (dm->used != used)) {
+		printf("# FAILED: the end of the server freed memory a device may still reach; "
+		       "nfrees(%u)\n",
+		       dm->nfrees);
+		return -1;
+	}
 
 	if (devmem_open(dm, &conn, 1, 0, 0)) {
 		return -1;
@@ -5313,6 +5322,91 @@ test_device_memory_of_a_failed_release_without_a_device(void)
 }
 
 /**
+ * The end of the server leaves a client kept for a region held as it is, whose
+ * hold is put or not, whose release failed or not, with its memory and region
+ * table, without stop and without released, and so a client that it releases
+ * itself; a client that upcie_server_reclaim() ended is not ended again
+ */
+static int
+test_device_memory_of_a_kept_client_at_the_end(void)
+{
+	const struct {
+		int release_err;
+		int stop_err;
+		int connected;
+		int put;
+		int reclaim;
+		uint32_t nfrees;
+	} cases[] = {
+		{0, -EIO, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 1},       {0, -EIO, 0, 1, 0, 0},
+		{0, -EIO, 0, 1, 1, 1}, {-EIO, -EIO, 0, 1, 0, 0}, {0, -EIO, 1, 0, 0, 0},
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+		struct devmem *dm = &g_devmem;
+		struct upcie_ipc_device_mem mem;
+		struct upcie_server_map *held = NULL;
+		struct upcie_ipc_conn conn;
+		uint64_t iova = 0;
+		uint32_t nstops;
+		int left;
+
+		if (devmem_open(dm, &conn, 1, 0, 0)) {
+			return -1;
+		}
+		// Bus Master Enable cannot be cleared either
+		dm->srv.pci_sysfs = "/nonexistent/upcie-test-sysfs";
+		dm->srv.domain.release = devmem_release;
+		dm->srv.domain.stop = devmem_stop;
+		dm->srv.domain.released = devmem_released;
+		dm->release_err = cases[i].release_err;
+		dm->stop_err = cases[i].stop_err;
+		if (upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem) ||
+		    upcie_server_region_get(
+			    &dm->srv.conns[0],
+			    &(struct upcie_ipc_ring_buf){.region = mem.region, .nbytes = 4096},
+			    UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held)) {
+			printf("# FAILED: allocate, and hold the allocation\n");
+			devmem_close(dm, &conn);
+			return -1;
+		}
+		if (!cases[i].connected) {
+			upcie_server_disconnect_local(&dm->srv, &conn);
+		}
+		if (cases[i].put) {
+			upcie_server_region_put(held);
+		}
+		if (cases[i].reclaim && (upcie_server_reclaim(&dm->srv) != 1)) {
+			printf("# FAILED: case(%zu) the reclaim\n", i);
+			upcie_server_term(&dm->srv);
+			return -1;
+		}
+		nstops = dm->nstops;
+		upcie_server_term(&dm->srv);
+		if (cases[i].connected) {
+			// Its release stopped the devices
+			nstops = dm->nstops;
+			upcie_ipc_conn_close(&conn);
+		}
+		left = dm->srv.conns[0].kept && dm->srv.conns[0].maps;
+		if ((left == cases[i].reclaim) || (dm->nstops != nstops) ||
+		    (dm->nreleased != (uint32_t)cases[i].reclaim) ||
+		    (dm->nfrees != cases[i].nfrees)) {
+			printf("# FAILED: case(%zu) at the end; left(%d) stops(%u) nreleased(%u) "
+			       "nfrees(%u)\n",
+			       i, left, dm->nstops - nstops, dm->nreleased, dm->nfrees);
+			return -1;
+		}
+		if (left) {
+			// upcie_server_term() left the region table allocated
+			free(dm->srv.conns[0].maps);
+		}
+	}
+
+	return 0;
+}
+
+/**
  * An allocation of device memory reaches a device only through an attachment
  * in the allocation's address space: device 0 in an address space of its own
  * reaches none of device 1's, and two devices in one address space reach each
@@ -5455,6 +5549,8 @@ main(void)
 		 test_device_memory_of_a_failed_release_with_a_hold},
 		{"device_memory_of_a_failed_release_without_a_device",
 		 test_device_memory_of_a_failed_release_without_a_device},
+		{"device_memory_of_a_kept_client_at_the_end",
+		 test_device_memory_of_a_kept_client_at_the_end},
 	};
 	char dir[] = "/tmp/upcie-test-server-XXXXXX";
 	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};

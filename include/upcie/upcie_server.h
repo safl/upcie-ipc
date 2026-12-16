@@ -498,9 +498,9 @@ struct upcie_server_aspace_ops {
  * The callbacks run on the thread that calls upcie_server_step(), with the
  * base's lock held. What finishes a release, stop, heap_free, device_mem_free,
  * released and the mapper's dma_unmap, also runs on a thread that calls
- * upcie_server_done() or upcie_server_reclaim(), with the lock held. handle,
- * region_info, reset, channel_close and release may return -EINPROGRESS to
- * answer later from another thread, with upcie_server_send()
+ * upcie_server_done(), upcie_server_reclaim() or upcie_server_term(), with the
+ * lock held. handle, region_info, reset, channel_close and release may return
+ * -EINPROGRESS to answer later from another thread, with upcie_server_send()
  * or upcie_server_done(); until then the base reads nothing more from that
  * connection and frees nothing of it. A callback must not call those two
  * itself, nor wait for a thread that does.
@@ -627,7 +627,11 @@ struct upcie_server_domain {
 	 * and whose devices could not be stopped, while one of those devices is
 	 * present; the allocations then stay in place until
 	 * upcie_server_reclaim() finds none of the devices present, or else until
-	 * the server ends, where the domain frees its records of them in released
+	 * the server ends, where the domain frees its records of them in
+	 * released. The base does not call device_mem_free either for the
+	 * allocations of a kept client that upcie_server_reclaim() was not called
+	 * for after the client's last put; released is not called for that
+	 * client
 	 */
 	void (*device_mem_free)(void *arg, struct upcie_server_conn *conn,
 				const struct upcie_server_map *map, int exported);
@@ -718,14 +722,18 @@ struct upcie_server_domain {
 	/**
 	 * Called once the base has removed a gone client's mappings, freed its
 	 * heap memory and forgotten its regions, after release, or after
-	 * upcie_server_reclaim() for a client that was kept. The domain
-	 * removes here the address spaces it gave the client with
+	 * upcie_server_reclaim() for a client that was kept. upcie_server_term()
+	 * calls it for a client still stranded, after upcie_server_term() has
+	 * freed the client's region table; the memory that a device may still
+	 * reach stays mapped. released is not called for a kept client that
+	 * upcie_server_reclaim() was not called for after the client's last put.
+	 * The domain removes here the address spaces it gave the client with
 	 * upcie_server_conn_aspace(), which it keeps valid, with the device's
 	 * translation behind them, until then, since the base's dma_unmap still
 	 * names them, and frees what conn->domain points to, which the base
 	 * clears after. Runs with the base's lock held, on the thread that steps
-	 * or that calls upcie_server_done() or upcie_server_reclaim(). NULL for
-	 * none
+	 * or that calls upcie_server_done(), upcie_server_reclaim() or
+	 * upcie_server_term(). NULL for none
 	 */
 	void (*released)(void *arg, struct upcie_server_conn *conn);
 
@@ -2374,11 +2382,12 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
  *
  * Their mappings, channels and slots were kept. The domain calls this after
  * each put of a last hold on a kept client's memory, as after deleting a queue
- * that held the memory, and after each upcie_server_dev_remove(). A call ends
- * every kept client that has no region held, a stranded one included once its
- * devices are removed, and frees the client's channels, so the domain uses the
- * channels of none of them when it calls. Takes the base's lock, or runs under
- * it when called from a callback, as from stop or reset.
+ * that held the memory, after each upcie_server_dev_remove(), and before
+ * upcie_server_term(). A call ends every kept client that has no region held,
+ * a stranded one included once its devices are removed, and frees the client's
+ * channels, so the domain uses the channels of none of them when it calls.
+ * Takes the base's lock, or runs under it when called from a callback, as from
+ * stop or reset.
  *
  * A client whose release failed, and whose devices could not be stopped, keeps
  * its memory in place while a region of it is held or a device it attached to
@@ -2620,7 +2629,14 @@ upcie_server_listen(struct upcie_server *srv, const char *path)
  * Waits for answers owed by the domain, so the thread that answers has to
  * run until this returns. Every connection is shut down first, so no client
  * receives an answer owed to it; it sees its connection end instead, and
- * upcie_server_done() returns -EPIPE.
+ * upcie_server_done() returns -EPIPE. A kept client that is not stranded stays
+ * as it is: its region table, its channels and its memory stay allocated, and
+ * released is not called for it. The domain ends such a client with
+ * upcie_server_reclaim() once it has put the client's last hold and no longer
+ * uses the client's channels, before it calls upcie_server_term(). A client
+ * that upcie_server_term() itself releases, and whose release leaves a region
+ * held, stays the same way, and nothing ends it. No thread of the domain calls
+ * into the base after this returns.
  */
 static inline void
 upcie_server_term(struct upcie_server *srv)
@@ -2666,6 +2682,9 @@ upcie_server_term(struct upcie_server *srv)
 			if (conn->channels[c]) {
 				upcie_server_channel_free(conn->channels[c]);
 			}
+		}
+		for (uint32_t m = 0; conn->maps && (m < conn->nmaps); ++m) {
+			free(conn->maps[m].pages);
 		}
 		free(conn->maps);
 		conn->maps = NULL;
