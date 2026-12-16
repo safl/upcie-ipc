@@ -3356,6 +3356,300 @@ out:
 	return ret;
 }
 
+/** Where aspace_attach_own() puts an attachment; 0 for an address space of its own */
+static uint8_t g_shared_aspace;
+
+/**
+ * Put the attachment in g_shared_aspace, or in an address space added for it,
+ * as a GPU context per client
+ */
+static int
+aspace_attach_own(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, uint32_t dev_index,
+		  uint8_t UPCIE_UNUSED(arrangement))
+{
+	uint8_t aspace = g_shared_aspace;
+	int err = 0;
+
+	if (!aspace) {
+		err = upcie_server_aspace_add(g_aspace_srv, UPCIE_IPC_ASPACE_KIND_DEVICE,
+					      UPCIE_IPC_IOVA_POLICY_VA, 0, 0, &aspace);
+	}
+
+	return err ? err : upcie_server_conn_aspace(g_aspace_srv, conn, dev_index, aspace);
+}
+
+/** The device whose detach aspace_detach_own() removes the address space of */
+static uint32_t g_detach_dev;
+
+/**
+ * Remove the address space of the attachment to device g_detach_dev, whose
+ * errno fails the detach
+ */
+static int
+aspace_detach_own(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, uint32_t dev_index)
+{
+	// As a domain that reclaims on deleting the client's queues; ends no client
+	if (upcie_server_reclaim(g_aspace_srv)) {
+		return -EFAULT;
+	}
+
+	return (dev_index != g_detach_dev)
+		       ? 0
+		       : upcie_server_aspace_remove(g_aspace_srv, conn->aspaces[dev_index]);
+}
+
+/** Stop only the client's use of the device */
+static int
+aspace_stop_client(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+		   uint32_t UPCIE_UNUSED(dev_index))
+{
+	return 0;
+}
+
+/**
+ * Reclaim the kept clients, as on deleting a queue, then fail the detach;
+ * -EFAULT when the detach is no longer recorded after the reclaim
+ */
+static int
+aspace_detach_reclaim(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn,
+		      uint32_t UPCIE_UNUSED(dev_index))
+{
+	upcie_server_reclaim(g_aspace_srv);
+
+	return (g_aspace_srv->detaching == conn) ? -EIO : -EFAULT;
+}
+
+/**
+ * The domain's detach removes the address space that the domain's attach gave
+ * the attachment. While a mapping of the client or of another client, another
+ * client's attachment, that of a client kept for a held region included, the
+ * client's attachment to another device, or a device is in it, the removal
+ * fails, the detach fails with it, and the attachment stays in the address
+ * space. A detach that reclaims another client, whose released removes the
+ * address space, and then fails leaves the address space in place. Outside
+ * detach, the attachment counts again
+ */
+static int
+test_an_attachment_s_address_space_ends_with_it(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_attach attach = {0};
+	struct upcie_ipc_dma_map map = {.flags = UPCIE_IPC_DMA_MAP_FLAG_READ,
+					.address = 0x40000000,
+					.size = 4096,
+					.page_size = 4096,
+					.argsz = sizeof(map) - sizeof(map.hdr)};
+	struct upcie_ipc_dma_unmap unmap = {.argsz = sizeof(unmap) - sizeof(unmap.hdr)};
+	struct upcie_ipc_hdr detach;
+	struct upcie_server_conn *a, *b, *c;
+	struct upcie_server_map *held = NULL;
+	int sv[2] = {-1, -1}, sv2[2] = {-1, -1}, sv3[2] = {-1, -1}, fd, n, ret = -1;
+	uint64_t iova;
+	uint8_t own;
+
+	fd = memfd_create("upcie-test-detach", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, 4096) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv3) || upcie_server_adopt(&srv, sv[0]) ||
+	    upcie_server_adopt(&srv, sv2[0]) || upcie_server_adopt(&srv, sv3[0])) {
+		return -1;
+	}
+	a = &srv.conns[0];
+	b = &srv.conns[1];
+	c = &srv.conns[2];
+	g_aspace_srv = &srv;
+	g_shared_aspace = 0;
+	g_detach_dev = 0;
+	srv.ndevs = 2;
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = va_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	srv.domain.attach = aspace_attach_own;
+	srv.domain.detach = aspace_detach_own;
+	srv.domain.stop = aspace_stop_client;
+
+	if ((conn_attach(&srv, a, 0, &attach) < 0) || !attach.aspace ||
+	    (conn_cmd(&srv, a, &map.hdr, UPCIE_IPC_OP_DMA_MAP, sizeof(map), 0, fd) < 0)) {
+		printf("# FAILED: attach in an address space of its own, and map\n");
+		goto out;
+	}
+	own = attach.aspace;
+	n = conn_cmd(&srv, a, &detach, UPCIE_IPC_OP_DETACH, sizeof(detach), 0, -1);
+	if ((n != -EBUSY) || !(a->devs & 1) || (a->aspaces[0] != own) || !srv.aspaces[own].kind) {
+		printf("# FAILED: detach with a mapping in the address space; n(%d)\n", n);
+		goto out;
+	}
+	unmap.region = map.region;
+	if ((conn_cmd(&srv, a, &unmap.hdr, UPCIE_IPC_OP_DMA_UNMAP, sizeof(unmap), 0, -1) < 0) ||
+	    (upcie_server_aspace_remove(&srv, own) != -EBUSY)) {
+		printf("# FAILED: unmap, and the attachment outside detach keeps the address "
+		       "space\n");
+		goto out;
+	}
+
+	// One at a time: another client's attachment, another client's mapping
+	// after it detached, device 0 itself, the attachment to device 1, and the
+	// attachment of a client kept for a held region
+	g_shared_aspace = own;
+	for (int other = 0; other < 5; ++other) {
+		const char *what[] = {"another client", "another client's mapping", "device 0",
+				      "device 1", "a kept client"};
+
+		switch (other) {
+		case 0:
+			n = conn_attach(&srv, b, 0, &attach);
+			break;
+		case 1:
+			// b's detach removes nothing, and b's mapping stays
+			g_detach_dev = UINT32_MAX;
+			n = conn_cmd(&srv, b, &map.hdr, UPCIE_IPC_OP_DMA_MAP, sizeof(map), 0, fd);
+			if (n >= 0) {
+				n = conn_cmd(&srv, b, &detach, UPCIE_IPC_OP_DETACH, sizeof(detach),
+					     0, -1);
+			}
+			g_detach_dev = 0;
+			break;
+		case 2:
+			n = upcie_server_dev_aspace(&srv, 0, own);
+			break;
+		case 3:
+			n = conn_attach(&srv, a, 1, &attach);
+			break;
+		default:
+			// c's device stops, and c's mapping is unmapped
+			n = conn_attach(&srv, c, 0, &attach);
+			if (n >= 0) {
+				n = conn_cmd(&srv, c, &map.hdr, UPCIE_IPC_OP_DMA_MAP, sizeof(map),
+					     0, fd);
+			}
+			if ((n >= 0) &&
+			    upcie_server_region_get(c,
+						    &(struct upcie_ipc_ring_buf){
+							    .region = map.region, .nbytes = 4096},
+						    UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held)) {
+				n = -1;
+			}
+			if (n >= 0) {
+				upcie_server_release(&srv, c);
+				n = c->kept ? 0 : -1;
+			}
+			break;
+		}
+		if ((n < 0) || ((other == 0 || other >= 3) && (attach.aspace != own))) {
+			printf("# FAILED: put %s in the address space; n(%d)\n", what[other], n);
+			goto out;
+		}
+		n = conn_cmd(&srv, a, &detach, UPCIE_IPC_OP_DETACH, sizeof(detach), 0, -1);
+		if ((n != -EBUSY) || !(a->devs & 1) || (a->aspaces[0] != own) ||
+		    !srv.aspaces[own].kind) {
+			printf("# FAILED: detach with %s in the address space; n(%d)\n",
+			       what[other], n);
+			goto out;
+		}
+		n = 0;
+		switch (other) {
+		case 0:
+			break;
+		case 1:
+			upcie_server_release(&srv, b);
+			break;
+		case 2:
+			n = upcie_server_dev_aspace(&srv, 0, 0);
+			break;
+		case 3:
+			n = conn_cmd(&srv, a, &detach, UPCIE_IPC_OP_DETACH, sizeof(detach), 1, -1);
+			break;
+		default:
+			upcie_server_region_put(held);
+			srv.domain.detach = aspace_detach_reclaim;
+			srv.domain.released = aspace_released;
+			n = conn_cmd(&srv, a, &detach, UPCIE_IPC_OP_DETACH, sizeof(detach), 0, -1);
+			srv.domain.detach = aspace_detach_own;
+			srv.domain.released = NULL;
+			if ((n != -EIO) || c->maps || !(a->devs & 1) || !srv.aspaces[own].kind) {
+				printf("# FAILED: a detach that reclaims a kept client and fails; "
+				       "n(%d) kind(%u)\n",
+				       n, srv.aspaces[own].kind);
+				goto out;
+			}
+			n = 0;
+			break;
+		}
+		if (n < 0) {
+			printf("# FAILED: take %s out of the address space; n(%d)\n", what[other],
+			       n);
+			goto out;
+		}
+	}
+
+	n = conn_cmd(&srv, a, &detach, UPCIE_IPC_OP_DETACH, sizeof(detach), 0, -1);
+	if ((n < 0) || (a->devs & 1) || (a->aspaces[0] != UPCIE_SERVER_ASPACE_NONE) ||
+	    srv.aspaces[own].kind) {
+		printf("# FAILED: detach removes the address space; n(%d) kind(%u)\n", n,
+		       srv.aspaces[own].kind);
+		goto out;
+	}
+
+	// Outside detach, the attachment counts again, and a detach ends only
+	// the attachment to its own device
+	g_shared_aspace = 0;
+	if ((conn_attach(&srv, a, 0, &attach) < 0) || !attach.aspace ||
+	    (upcie_server_aspace_remove(&srv, attach.aspace) != -EBUSY)) {
+		printf("# FAILED: attach again, and the attachment outside detach\n");
+		goto out;
+	}
+	own = attach.aspace;
+	// The attachment to a lower device counts in the detach from a higher one
+	g_shared_aspace = own;
+	g_detach_dev = 1;
+	if ((conn_attach(&srv, a, 1, &attach) < 0) || (attach.aspace != own)) {
+		printf("# FAILED: attach device 1 in the address space of device 0\n");
+		goto out;
+	}
+	n = conn_cmd(&srv, a, &detach, UPCIE_IPC_OP_DETACH, sizeof(detach), 1, -1);
+	if ((n != -EBUSY) || !(a->devs & 2) || !srv.aspaces[own].kind) {
+		printf("# FAILED: detach from device 1 with device 0 in the address space; "
+		       "n(%d)\n",
+		       n);
+		goto out;
+	}
+	g_detach_dev = UINT32_MAX;
+	n = conn_cmd(&srv, a, &detach, UPCIE_IPC_OP_DETACH, sizeof(detach), 1, -1);
+	g_shared_aspace = 0;
+	if ((n < 0) || (a->devs & 2) || !srv.aspaces[own].kind) {
+		printf("# FAILED: detach from device 1, which leaves the address space; "
+		       "n(%d)\n",
+		       n);
+		goto out;
+	}
+	if ((conn_attach(&srv, a, 1, &attach) < 0) || !attach.aspace || (attach.aspace == own)) {
+		printf("# FAILED: attach device 1 in an address space of its own\n");
+		goto out;
+	}
+	g_detach_dev = 1;
+	n = conn_cmd(&srv, a, &detach, UPCIE_IPC_OP_DETACH, sizeof(detach), 1, -1);
+	if ((n < 0) || srv.aspaces[attach.aspace].kind || !(a->devs & 1) ||
+	    (a->aspaces[0] != own) || !srv.aspaces[own].kind) {
+		printf("# FAILED: detach from device 1 removes its address space; n(%d)\n", n);
+		goto out;
+	}
+	ret = 0;
+out:
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		if (srv.conns[c].sock >= 0) {
+			upcie_server_release(&srv, &srv.conns[c]);
+		}
+	}
+	close(sv[1]);
+	close(sv2[1]);
+	close(sv3[1]);
+	close(fd);
+	upcie_server_term(&srv);
+	return ret;
+}
+
 /** Put a client's attachment to device 1 in the address space g_reach_aspace */
 static uint8_t g_reach_aspace;
 
@@ -6018,6 +6312,8 @@ main(void)
 		{"mediated_needs_a_pin_limit", test_mediated_needs_a_pin_limit},
 		{"address_spaces_of_attachments_and_devices",
 		 test_address_spaces_of_attachments_and_devices},
+		{"an_attachment_s_address_space_ends_with_it",
+		 test_an_attachment_s_address_space_ends_with_it},
 		{"a_region_reaches_only_its_address_space",
 		 test_a_region_reaches_only_its_address_space},
 		{"a_delegated_client_lets_the_server_choose",

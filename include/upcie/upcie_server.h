@@ -753,7 +753,11 @@ struct upcie_server_domain {
 	 * channel and no device memory on it, before the base ends the
 	 * attachment; undo what attach did. Return 0, or a negative errno, as -EBUSY while the
 	 * client holds something of the domain's on the device, and the attachment stays. NULL
-	 * ends every attachment
+	 * ends every attachment. An address space that attach gave the
+	 * attachment with upcie_server_conn_aspace() is removed here with
+	 * upcie_server_aspace_remove(), which returns -EBUSY while a mapping or
+	 * another attachment is in it; remove it last, as the attachment stays
+	 * in it after a detach that fails
 	 */
 	int (*detach)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index);
 
@@ -921,6 +925,13 @@ struct upcie_server {
 	struct upcie_ipc_status_aspace aspaces[UPCIE_SERVER_ASPACES_MAX];
 	uint8_t aspace_flags[UPCIE_SERVER_ASPACES_MAX]; ///< UPCIE_SERVER_ASPACE_*
 	uint32_t naspaces;                              ///< One past the highest index in use
+	/**
+	 * The client whose detach runs, NULL otherwise; upcie_server_aspace_remove()
+	 * does not count the attachment that the detach ends
+	 */
+	const struct upcie_server_conn *detaching;
+	uint32_t detaching_dev; ///< The device whose attachment the detach ends
+
 	int aspace_fd;             ///< Passed in ATTACH to clients of aspaces[0] when >= 0
 	struct iommufd *iommufd;   ///< Set by upcie_server_use_iommufd()
 	struct vfio_container *container; ///< Set by upcie_server_use_aspace() for type1
@@ -1785,6 +1796,9 @@ upcie_server_dev_present(const struct upcie_server *srv, uint32_t dev_index)
  * device, attachment or mapping is in it, as after the release of its last
  * client; with the base's lock held
  *
+ * The attachment that the domain's detach ends is not counted, so that
+ * detach removes the address space that attach gave the attachment.
+ *
  * @return 0 on success, -EINVAL for aspaces[0] or an index not in use, -EBUSY
  *         while something is in it
  */
@@ -1804,7 +1818,8 @@ upcie_server_aspace_remove(struct upcie_server *srv, uint8_t aspace)
 
 		// A released client keeps its devs until the slot is taken again
 		for (uint32_t d = 0; ((conn->sock >= 0) || conn->maps) && (d < srv->ndevs); ++d) {
-			if ((conn->devs & (1ULL << d)) && (conn->aspaces[d] == aspace)) {
+			if ((conn->devs & (1ULL << d)) && (conn->aspaces[d] == aspace) &&
+			    ((conn != srv->detaching) || (d != srv->detaching_dev))) {
 				return -EBUSY;
 			}
 		}
@@ -2403,12 +2418,18 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 static inline int
 upcie_server_reclaim(struct upcie_server *srv)
 {
+	const struct upcie_server_conn *detaching;
 	int n = 0, locked;
 
 	locked = pthread_mutex_lock(&srv->lock);
 	if (locked && (locked != EDEADLK)) {
 		return -locked;
 	}
+	// When detach calls this, upcie_server_aspace_remove() in the released of
+	// a client finished here must count the attachment being detached, which
+	// stays when detach fails
+	detaching = srv->detaching;
+	srv->detaching = NULL;
 	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
 		struct upcie_server_conn *conn = &srv->conns[i];
 
@@ -2430,6 +2451,7 @@ upcie_server_reclaim(struct upcie_server *srv)
 			n += 1;
 		}
 	}
+	srv->detaching = detaching;
 	if (!locked) {
 		pthread_mutex_unlock(&srv->lock);
 	}
@@ -3466,8 +3488,12 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			}
 		}
 		if (srv->domain.detach) {
-			int err = srv->domain.detach(srv->domain.arg, conn, cmd.dev_index);
+			int err;
 
+			srv->detaching = conn;
+			srv->detaching_dev = cmd.dev_index;
+			err = srv->domain.detach(srv->domain.arg, conn, cmd.dev_index);
+			srv->detaching = NULL;
 			if (err) {
 				return err;
 			}
