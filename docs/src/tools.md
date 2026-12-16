@@ -10,9 +10,16 @@ command, `upcie --exec-path`. `upcie` then runs the two programs as
 `upcie conform <socket>` checks the device server listening at `<socket>`
 against those requirements of the protocol that a client can observe.
 `upcie conform` opens one connection per check and prints the outcome in the
-Test Anything Protocol. The checks need none of the server's devices. The exit
-status is 0 when the server passed every check, 1 when the server failed a
-check or `upcie` cannot connect, and 2 on a usage error.
+Test Anything Protocol. The checks `heap_sealed` and `device_mem` attach to
+device 0. `heap_sealed` checks the seals of the heap memory that the server
+sends in the reply to `UPCIE_IPC_OP_ATTACH`. `device_mem` sends
+`UPCIE_IPC_OP_DEVICE_MEM_ALLOC` with invalid arguments, so a conforming server
+allocates nothing. A server without device 0 answers the attachment with
+`ENODEV`. When the attachment fails, `heap_sealed` and `device_mem` skip the
+steps that need the attachment and pass. The other checks need none of the
+server's devices. The exit status is 0 when the server passed every check, 1
+when the server failed a check or `upcie` cannot connect, and 2 on a usage
+error.
 
 ```text
 $ upcie conform /run/upcie/server.sock
@@ -20,8 +27,8 @@ ok 1 - version
 ok 2 - version_as_observer
 ok 3 - version_unsupported_major
 ...
-ok 19 - posted_before_version
-1..19
+ok 20 - posted_before_version
+1..20
 ```
 
 `upcie conform --list-checks` prints the names of the checks in the order
