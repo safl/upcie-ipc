@@ -3785,6 +3785,7 @@ struct devmem {
 	int stop_err;                   ///< What devmem_stop returns
 	uint32_t nreleases;             ///< Calls of devmem_release
 	uint32_t nfrees_at_release;     ///< nfrees when devmem_release was called
+	uint32_t nreleased;             ///< Calls of devmem_released
 	uint32_t ndetaches;             ///< Calls of devmem_detach
 	uint32_t nresets;               ///< Resets the domain made
 	uint8_t own_aspace;             ///< Where devmem_attach_own puts the attachment
@@ -3886,6 +3887,14 @@ devmem_release(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn))
 	dm->nfrees_at_release = dm->nfrees;
 
 	return dm->release_err;
+}
+
+static void
+devmem_released(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn))
+{
+	struct devmem *dm = arg;
+
+	dm->nreleased += 1;
 }
 
 static int
@@ -5130,6 +5139,180 @@ test_device_memory_at_the_release(void)
 }
 
 /**
+ * A client whose release failed, whose devices could not be stopped, and that
+ * had a region held keeps its device memory once the hold is put:
+ * upcie_server_reclaim() does not free it, and the end of the server releases
+ * the client with the memory in place. While the region is held the client is
+ * not stranded; when the stop took, upcie_server_reclaim() ends the client
+ */
+static int
+test_device_memory_of_a_failed_release_with_a_hold(void)
+{
+	for (int stopped = 0; stopped < 2; ++stopped) {
+		struct devmem *dm = &g_devmem;
+		struct upcie_ipc_device_mem mem;
+		struct upcie_server_map *held = NULL;
+		struct upcie_ipc_conn conn;
+		uint64_t iova = 0;
+		int reclaimed;
+
+		if (devmem_open(dm, &conn, 1, 0, 0)) {
+			return -1;
+		}
+		// Bus Master Enable cannot be cleared either
+		dm->srv.pci_sysfs = "/nonexistent/upcie-test-sysfs";
+		dm->srv.domain.release = devmem_release;
+		dm->srv.domain.stop = devmem_stop;
+		dm->srv.domain.released = devmem_released;
+		dm->release_err = -EIO;
+		dm->stop_err = stopped ? 0 : -EIO;
+		if (upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem) ||
+		    upcie_server_region_get(
+			    &dm->srv.conns[0],
+			    &(struct upcie_ipc_ring_buf){.region = mem.region, .nbytes = 4096},
+			    UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held)) {
+			printf("# FAILED: allocate, and hold the allocation\n");
+			devmem_close(dm, &conn);
+			return -1;
+		}
+		upcie_server_disconnect_local(&dm->srv, &conn);
+		reclaimed = upcie_server_reclaim(&dm->srv);
+		if (reclaimed || !dm->srv.conns[0].kept || dm->srv.conns[0].stranded) {
+			printf("# FAILED: stopped(%d) the reclaim with the region held; "
+			       "reclaimed(%d) kept(%d) stranded(%d)\n",
+			       stopped, reclaimed, dm->srv.conns[0].kept,
+			       dm->srv.conns[0].stranded);
+			upcie_server_region_put(held);
+			upcie_server_term(&dm->srv);
+			return -1;
+		}
+		upcie_server_region_put(held);
+		reclaimed = upcie_server_reclaim(&dm->srv);
+		if ((reclaimed != stopped) || (dm->nfrees != (uint32_t)stopped) ||
+		    (dm->nreleased != (uint32_t)stopped) || (dm->srv.conns[0].kept == stopped)) {
+			printf("# FAILED: stopped(%d) the reclaim; reclaimed(%d) nfrees(%u) "
+			       "nreleased(%u)\n",
+			       stopped, reclaimed, dm->nfrees, dm->nreleased);
+			upcie_server_term(&dm->srv);
+			return -1;
+		}
+		upcie_server_term(&dm->srv);
+		if ((dm->nfrees != (uint32_t)stopped) || (dm->nreleased != 1) ||
+		    dm->srv.conns[0].maps) {
+			printf("# FAILED: stopped(%d) the end of the server; nfrees(%u) "
+			       "nreleased(%u)\n",
+			       stopped, dm->nfrees, dm->nreleased);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * A client whose release failed, and whose devices could not be stopped, is
+ * ended by upcie_server_reclaim() once no region is held and no device it
+ * attached to is present: the device was removed before the release, after
+ * it, or after the put and a reclaim, or the client attached to none, or held
+ * no region and was stranded by its release. The removed index is free again.
+ * While a region is held, or another device it attached to is present, the
+ * client stays, whichever of its devices is removed
+ */
+static int
+test_device_memory_of_a_failed_release_without_a_device(void)
+{
+	enum { BEFORE, AFTER, NONE, OTHER, LATER, UNHELD, OTHER_HIGH };
+
+	for (int when = BEFORE; when <= OTHER_HIGH; ++when) {
+		struct devmem *dm = &g_devmem;
+		struct upcie_ipc_device_mem mem;
+		struct upcie_server_map *held = NULL;
+		struct upcie_ipc_conn conn;
+		uint64_t iova = 0;
+		int reclaimed, heap_fd, aspace_fd;
+		int stranded = (when == OTHER) || (when == OTHER_HIGH);
+
+		if (devmem_open(dm, &conn, 1, 0, 0)) {
+			return -1;
+		}
+		// Bus Master Enable cannot be cleared either
+		dm->srv.pci_sysfs = "/nonexistent/upcie-test-sysfs";
+		dm->srv.domain.release = devmem_release;
+		dm->srv.domain.stop = devmem_stop;
+		dm->srv.domain.released = devmem_released;
+		dm->release_err = -EIO;
+		dm->stop_err = -EIO;
+		if ((stranded &&
+		     upcie_ipc_conn_attach(&conn, 1, &dm->attach, &heap_fd, &aspace_fd)) ||
+		    upcie_ipc_conn_device_mem_alloc(&conn, 0, 4096, 0, &mem) ||
+		    ((when != UNHELD) &&
+		     upcie_server_region_get(
+			     &dm->srv.conns[0],
+			     &(struct upcie_ipc_ring_buf){.region = mem.region, .nbytes = 4096},
+			     UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held))) {
+			printf("# FAILED: allocate, and hold the allocation\n");
+			devmem_close(dm, &conn);
+			return -1;
+		}
+		if (when == BEFORE) {
+			upcie_server_dev_remove(&dm->srv, 0);
+		}
+		if (when == NONE) {
+			dm->srv.conns[0].devs = 0;
+		}
+		upcie_server_disconnect_local(&dm->srv, &conn);
+		if ((when == AFTER) || (when == OTHER)) {
+			upcie_server_dev_remove(&dm->srv, 0);
+		}
+		if (when == OTHER_HIGH) {
+			upcie_server_dev_remove(&dm->srv, 1);
+		}
+		reclaimed = upcie_server_reclaim(&dm->srv);
+		// A release with the device removed before it frees the memory
+		if (held && (reclaimed || dm->nreleased || dm->srv.conns[0].stranded ||
+			     ((when != BEFORE) && dm->nfrees))) {
+			printf("# FAILED: case(%d) the reclaim with the region held; "
+			       "reclaimed(%d) nfrees(%u) nreleased(%u)\n",
+			       when, reclaimed, dm->nfrees, dm->nreleased);
+			upcie_server_region_put(held);
+			upcie_server_term(&dm->srv);
+			return -1;
+		}
+		if (held) {
+			upcie_server_region_put(held);
+		}
+		if ((when == LATER) || (when == UNHELD)) {
+			reclaimed = upcie_server_reclaim(&dm->srv);
+			if (reclaimed || dm->nfrees || dm->nreleased ||
+			    !dm->srv.conns[0].stranded) {
+				printf("# FAILED: case(%d) the reclaim with the device present; "
+				       "reclaimed(%d) nfrees(%u) nreleased(%u)\n",
+				       when, reclaimed, dm->nfrees, dm->nreleased);
+				upcie_server_term(&dm->srv);
+				return -1;
+			}
+			upcie_server_dev_remove(&dm->srv, 0);
+		}
+		reclaimed = upcie_server_reclaim(&dm->srv);
+		if ((reclaimed != !stranded) || (dm->nfrees != (uint32_t)!stranded) ||
+		    (dm->nreleased != (uint32_t)!stranded) ||
+		    (dm->srv.conns[0].kept != stranded) ||
+		    (dm->srv.conns[0].stranded != stranded) ||
+		    (upcie_server_dev_held(&dm->srv, 0) != stranded)) {
+			printf("# FAILED: case(%d) the reclaim; reclaimed(%d) nfrees(%u) "
+			       "nreleased(%u) stranded(%d) dev_held(%d)\n",
+			       when, reclaimed, dm->nfrees, dm->nreleased,
+			       dm->srv.conns[0].stranded, upcie_server_dev_held(&dm->srv, 0));
+			upcie_server_term(&dm->srv);
+			return -1;
+		}
+		upcie_server_term(&dm->srv);
+	}
+
+	return 0;
+}
+
+/**
  * An allocation of device memory reaches a device only through an attachment
  * in the allocation's address space: device 0 in an address space of its own
  * reaches none of device 1's, and two devices in one address space reach each
@@ -5268,6 +5451,10 @@ main(void)
 		{"device_memory_at_the_release", test_device_memory_at_the_release},
 		{"device_memory_reaches_only_its_address_space",
 		 test_device_memory_reaches_only_its_address_space},
+		{"device_memory_of_a_failed_release_with_a_hold",
+		 test_device_memory_of_a_failed_release_with_a_hold},
+		{"device_memory_of_a_failed_release_without_a_device",
+		 test_device_memory_of_a_failed_release_without_a_device},
 	};
 	char dir[] = "/tmp/upcie-test-server-XXXXXX";
 	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};

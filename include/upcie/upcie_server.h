@@ -311,7 +311,12 @@ struct upcie_server_conn {
 			  ///< unused
 	struct upcie_server_channel *channels[UPCIE_SERVER_CHANNELS_MAX]; ///< NULL when free
 	int kept; ///< Ended, but its channels and mappings are kept, and the slot with them
-	int stranded; ///< Kept until the server ends: its release failed and no stop took
+	/**
+	 * Its release failed, no stop took, and no region was held at the release
+	 * or at the last upcie_server_reclaim(); see upcie_server_reclaim()
+	 */
+	int stranded;
+	int unstopped; ///< Its release failed and no stop took; see upcie_server_reclaim()
 	struct upcie_server_out *out_head; ///< The outbox, oldest first; NULL when empty
 	struct upcie_server_out *out_tail; ///< Its newest
 	uint32_t nout;                     ///< Messages in it
@@ -619,8 +624,10 @@ struct upcie_server_domain {
 	 * user, until the server closes the device, unless the domain revoked
 	 * every dma-buf of the allocation for good. The base does not call
 	 * device_mem_free for the allocations of a client whose release failed
-	 * and whose devices could not be stopped, which stay in place until the
-	 * server ends; the domain frees its records of those in released
+	 * and whose devices could not be stopped, while one of those devices is
+	 * present; the allocations then stay in place until
+	 * upcie_server_reclaim() finds none of the devices present, or else until
+	 * the server ends, where the domain frees its records of them in released
 	 */
 	void (*device_mem_free)(void *arg, struct upcie_server_conn *conn,
 				const struct upcie_server_map *map, int exported);
@@ -711,8 +718,8 @@ struct upcie_server_domain {
 	/**
 	 * Called once the base has removed a gone client's mappings, freed its
 	 * heap memory and forgotten its regions, after release, or after
-	 * upcie_server_reclaim() for a client whose regions were held. The
-	 * domain removes here the address spaces it gave the client with
+	 * upcie_server_reclaim() for a client that was kept. The domain
+	 * removes here the address spaces it gave the client with
 	 * upcie_server_conn_aspace(), which it keeps valid, with the device's
 	 * translation behind them, until then, since the base's dma_unmap still
 	 * names them, and frees what conn->domain points to, which the base
@@ -2037,7 +2044,10 @@ out:
  * until UPCIE_IPC_OP_DEVICE_MEM_FREE or the client's release, which call the
  * domain's device_mem_free, and keeps the client attached, since
  * UPCIE_IPC_OP_DETACH answers EBUSY until then. The device is the
- * caller's to close once this returns.
+ * caller's to close once this returns. Once every device that a client whose
+ * release and stop failed attached to is removed, and no region of the client
+ * is held, the next upcie_server_reclaim() frees the client's memory, so the
+ * caller does not remove a device that may still reach memory.
  *
  * @return 0 on success, -ENODEV for an index with no device, or a negative
  *         errno when taking the base's lock failed
@@ -2276,7 +2286,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 	// channels fail
 	// A release that failed leaves the device reaching the memory as a held
 	// region does, but no put tells when it stops, so a failed stop keeps the
-	// memory until the server ends
+	// memory as upcie_server_reclaim() describes
 	if (held || (failed && conn->devs)) {
 		int err = upcie_server_devices_stop(srv, conn);
 
@@ -2285,6 +2295,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 			    "stop(%d)",
 			    conn->id, held, failed, err);
 		conn->stranded = keep_memory && !held;
+		conn->unstopped = keep_memory && failed;
 		// The domain's stop may have put the last hold already
 		held = keep_memory || upcie_server_regions_held(conn);
 		conn->kept = held;
@@ -2359,12 +2370,23 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 }
 
 /**
- * Finish the release of the clients whose regions were held when they went
+ * Finish the release of the clients that were kept when they went
  *
- * Their mappings, channels and slots were kept. The domain calls this after it
- * puts the last hold on such a client's memory and no longer uses its
- * channels, as after deleting a queue that held the memory. Takes the base's
- * lock, or runs under it when called from a callback, as from stop or reset.
+ * Their mappings, channels and slots were kept. The domain calls this after
+ * each put of a last hold on a kept client's memory, as after deleting a queue
+ * that held the memory, and after each upcie_server_dev_remove(). A call ends
+ * every kept client that has no region held, a stranded one included once its
+ * devices are removed, and frees the client's channels, so the domain uses the
+ * channels of none of them when it calls. Takes the base's lock, or runs under
+ * it when called from a callback, as from stop or reset.
+ *
+ * A client whose release failed, and whose devices could not be stopped, keeps
+ * its memory in place while a region of it is held or a device it attached to
+ * is present, since the base cannot tell whether that device still reaches the
+ * memory. Such a client with no region held is stranded and not counted in the
+ * return value; each call looks at its devices again, and once none is
+ * present, as after upcie_server_dev_remove(), ends the client as the others.
+ * upcie_server_term() calls released for a client still stranded.
  *
  * @return The number of clients whose release was finished, or a negative
  *         errno of pthread_mutex_lock()
@@ -2381,7 +2403,19 @@ upcie_server_reclaim(struct upcie_server *srv)
 	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
 		struct upcie_server_conn *conn = &srv->conns[i];
 
-		if (conn->kept && !conn->stranded && !upcie_server_regions_held(conn)) {
+		// Every stranded client is unstopped, so its devices are looked at again
+		if (conn->kept && !upcie_server_regions_held(conn)) {
+			conn->stranded = 0;
+			for (uint32_t d = 0; conn->unstopped && (d < srv->ndevs); ++d) {
+				if ((conn->devs & (1ULL << d)) &&
+				    upcie_server_dev_present(srv, d)) {
+					conn->stranded = 1;
+				}
+			}
+			if (conn->stranded) {
+				continue;
+			}
+			conn->unstopped = 0;
 			conn->kept = 0;
 			upcie_server_release_finish(srv, conn, 0);
 			n += 1;
@@ -2619,8 +2653,9 @@ upcie_server_term(struct upcie_server *srv)
 		}
 		pthread_mutex_lock(&srv->lock);
 	}
-	// A client whose release and stop failed was kept until the server ends;
-	// its memory stays mapped, as the device may still reach it
+	// A client whose release and stop failed, and that upcie_server_reclaim()
+	// did not end, ends here; its memory stays mapped, as a device may still
+	// reach it
 	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
 		struct upcie_server_conn *conn = &srv->conns[i];
 

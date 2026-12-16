@@ -1501,10 +1501,11 @@ old IOVAs, so the server MAY give the old IOVAs to a later mapping. Memory the
 domain entered stays the domain's. A server that cannot stop the device MUST
 leave the client's mappings, heap allocations and memory of a device in place
 rather than give the IOVAs of that memory to another client while the device
-reaches the memory. That memory MUST stay in place until a held region is
-let go or, when no region is held, until the server ends. Stopping the device
-also stops the device for the device's other clients; the cleanup has that
-cost.
+reaches the memory. When the domain's release failed, that memory MUST stay in
+place until the held regions are let go and every device the client was
+attached to is removed, or until the server ends. Otherwise that memory MUST
+stay in place until the held regions are let go. Stopping the device also stops
+the device for the device's other clients; the cleanup has that cost.
 
 ## 11. Channels
 
