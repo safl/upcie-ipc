@@ -505,13 +505,13 @@ sets `reset`, so that the domain deletes the queues before the device
 resets. Each connection carries one pointer for the domain's state.
 
 The base answers the other operations itself. The base checks `dev_index`,
-answers region information and reset with `EPERM` for a client not attached
-to the device, and answers reset with `EBUSY` while another client is
-attached. The base records each client's heap allocations, mappings and
-reported mappings, and lists them in the status. When a status message cannot
-hold every mapping, the base lists part of the mappings and sets
-`UPCIE_IPC_STATUS_FLAG_MAPS_CUT`. When the status message cannot hold every
-client either, the base lists part of the clients and sets
+answers region information and reset with `EPERM` for a client not attached to
+the device, and answers reset with `EBUSY` while another client is attached or
+another reset of the device is in progress. The base records each client's heap
+allocations, mappings and reported mappings, and lists them in the status. When
+a status message cannot hold every mapping, the base lists part of the mappings
+and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`. When the status message cannot hold
+every client either, the base lists part of the clients and sets
 `UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT`.
 
 `release` runs before the base unmaps the memory of a client that

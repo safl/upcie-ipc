@@ -339,12 +339,12 @@ MUST answer `UPCIE_IPC_OP_DEVICE_MEM_EXPORT` of the device's memory with
 memory.
 
 A removed device's index is free once no client is attached to the removed
-device and no client holds a mapping made with a command that named the
-removed device. Until then, the server MUST NOT give the index to another
-device, so that an index never names two devices to one client. A client
-attached to a removed device destroys the client's channels on that device,
-frees the client's memory of that device and detaches from the device, or
-closes the connection.
+device, no client holds a mapping made with a command that named the removed
+device, and no reset of the removed device is in progress. Until then, the
+server MUST NOT give the index to another device, so that an index never names
+two devices to one client. A client attached to a removed device destroys the
+client's channels on that device, frees the client's memory of that device and
+detaches from the device, or closes the connection.
 
 ### Devices that fail
 
@@ -352,8 +352,9 @@ A server MUST mark a device `UPCIE_IPC_DEV_FLAG_FAILED` when the device
 reports an error, such as an error that AER reports, when the server finds the
 device broken, or when the server stops the device's DMA in a release, as
 section 10 says. The server MUST then answer the operations that section 10
-lists for the device with `EIO` until a reset succeeds, or until the server
-sets the device up again and clears the flag. When the server marks a device
+lists for the device with `EIO` until a reset succeeds that the server began
+after the server last marked the device, or until the server sets the device
+up again and clears the flag. When the server marks a device
 that was not marked `UPCIE_IPC_DEV_FLAG_FAILED` before, the server MUST send
 every connected client an `UPCIE_IPC_OP_DEVICE_EVENT` notice with
 `UPCIE_IPC_DEVICE_EVENT_FAILED`. A client MAY then reset the device, as the
@@ -574,17 +575,29 @@ Statuses specific to this operation:
 
 The command and the reply are the header alone. The client MUST be attached to
 the device that `dev_index` names, unless the device is marked
-`UPCIE_IPC_DEV_FLAG_FAILED`, since no client can attach to a device marked so;
-a client in `UPCIE_IPC_ARRANGEMENT_MEDIATED` MUST NOT reset a device, whether
-the device is marked `UPCIE_IPC_DEV_FLAG_FAILED` or not. A server MUST NOT
-reset a device that another client is attached to, unless the device is marked
-`UPCIE_IPC_DEV_FLAG_FAILED` and so serves no client. A reset that succeeds
-MUST clear `UPCIE_IPC_DEV_FLAG_FAILED`.
+`UPCIE_IPC_DEV_FLAG_FAILED`, since no client can attach to a device marked so; a
+client in `UPCIE_IPC_ARRANGEMENT_MEDIATED` MUST NOT reset a device, whether the
+device is marked `UPCIE_IPC_DEV_FLAG_FAILED` or not. A server MUST NOT reset a
+device that another client is attached to, unless the device is marked
+`UPCIE_IPC_DEV_FLAG_FAILED` and so serves no client. A server MUST NOT begin a
+reset of a device before another reset of the device that the server began has
+succeeded or failed, whether or not the client that sent the other reset is
+still connected. A server MUST NOT answer a reset with success while the device
+holds a queue or other DMA state that was set up before the reset, apart from
+the device's access to memory of the device, which the server restores as the
+section on `UPCIE_IPC_OP_DEVICE_MEM_ALLOC` says. A reset that succeeds MUST
+clear `UPCIE_IPC_DEV_FLAG_FAILED`, unless the server marked the device
+`UPCIE_IPC_DEV_FLAG_FAILED` after the reset began. A client learns from
+`UPCIE_IPC_OP_STATUS` whether a reset that succeeded cleared the flag, and MAY
+reset the device again when the flag is still set.
 
 Statuses specific to this operation:
 
 * `EBUSY`: another client is attached to the device, and the device is not
-  marked `UPCIE_IPC_DEV_FLAG_FAILED`.
+  marked `UPCIE_IPC_DEV_FLAG_FAILED`; or another reset of the device is in
+  progress. A client answered `EBUSY` for a device marked
+  `UPCIE_IPC_DEV_FLAG_FAILED` MAY send the reset again, and learns from
+  `UPCIE_IPC_OP_STATUS` whether the other reset cleared the flag.
 * `ENOSYS`: the server cannot reset the device.
 
 ### UPCIE_IPC_OP_DMA_MAP
@@ -1480,35 +1493,37 @@ stays out of other allocations, as the section on
 
 A server always cleans up the memory of a client whose connection closed. A
 domain that cannot delete a queue, or cannot tell that the device has stopped
-using a region, MUST keep holding the region, or, when the queue is in memory
-of the server's, such as the heap, MUST report that the domain's release
-failed. The server then MUST make the device reach none of the client's memory
-before the server unmaps anything. The domain SHOULD first try a measure that
-does not affect the other clients, such as aborting only that client's queues.
-When that measure fails, the server MUST stop all of the device's DMA, for
-example by clearing Bus Master Enable in the command register or by a function
-reset, MUST mark the device with `UPCIE_IPC_DEV_FLAG_FAILED` in the status,
-and MUST answer `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`,
-`UPCIE_IPC_OP_DEVICE_REGION_EXPORT`, `UPCIE_IPC_OP_ATTACH`,
-`UPCIE_IPC_OP_DMA_MAP`, `UPCIE_IPC_OP_CHANNEL_CREATE` and
+using a region, MUST keep holding the region, or, when the queue is in memory of
+the server's, such as the heap, MUST report that the domain's release failed.
+The server then MUST make the device reach none of the client's memory before
+the server unmaps anything. The domain SHOULD first try a measure that does not
+affect the other clients, such as aborting only that client's queues. When that
+measure fails, the server MUST stop all of the device's DMA, for example by
+clearing Bus Master Enable in the command register or by a function reset, MUST
+mark the device with `UPCIE_IPC_DEV_FLAG_FAILED` in the status, and MUST answer
+`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`,
+`UPCIE_IPC_OP_ATTACH`, `UPCIE_IPC_OP_DMA_MAP`, `UPCIE_IPC_OP_CHANNEL_CREATE` and
 `UPCIE_IPC_OP_DEVICE_MEM_ALLOC` for the device, and
-`UPCIE_IPC_OP_DEVICE_MEM_EXPORT` of the device's memory, with `EIO` until a
-reset succeeds, or until the server sets the device up again and
-clears the flag. The server MUST answer a `DOMAIN` command that acts on the
-device in the same way, as section 6 says. In both cases the server MUST then
-unmap and free the client's memory as for any release. No device reaches the
-old IOVAs, so the server MAY give the old IOVAs to a later mapping. Memory the
-domain entered stays the domain's. A server that cannot stop the device MUST
-leave the client's mappings, heap allocations and memory of a device in place
-rather than give the IOVAs of that memory to another client while the device
-reaches the memory. When the domain's release failed, that memory MUST stay in
-place until the held regions are let go and every device the client was
-attached to is removed or has been reset with a reset that succeeded, or until
-the server ends. A reset that succeeds leaves the device with no queue or other
-DMA state that was set up before the reset, so the device reaches none of that
-memory. Otherwise that memory MUST stay in place until the held regions are let
-go. Stopping the device also stops the device for the device's other clients;
-the cleanup has that cost.
+`UPCIE_IPC_OP_DEVICE_MEM_EXPORT` of the device's memory, with `EIO` until the
+flag is cleared, as section 5 says. The server MUST answer a `DOMAIN` command
+that acts on the device in the same way, as section 6 says. In both cases the
+server MUST then unmap and free the client's memory as for any release. No
+device reaches the old IOVAs, so the server MAY give the old IOVAs to a later
+mapping. Memory the domain entered stays the domain's. A server that cannot stop
+the device MUST leave the client's mappings, heap allocations and memory of a
+device in place rather than give the IOVAs of that memory to another client
+while the device reaches the memory. When the domain's release failed, that
+memory MUST stay in place until the held regions are let go and every device of
+the client's that the server could not stop is removed, or has been reset by an
+`UPCIE_IPC_OP_DEVICE_RESET` that succeeded and that the server began after the
+release failed, or until the server ends. Such a reset leaves the device with no
+queue or other DMA state from before the reset, as the section on
+`UPCIE_IPC_OP_DEVICE_RESET` says, so no DMA that the client set up on the device
+reaches that memory any more. The server setting the device up again and
+clearing `UPCIE_IPC_DEV_FLAG_FAILED` itself does not count as such a reset.
+Otherwise that memory MUST stay in place until the held regions are let go.
+Stopping the device also stops the device for the device's other clients; the
+cleanup has that cost.
 
 ## 11. Channels
 

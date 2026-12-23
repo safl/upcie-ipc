@@ -1279,10 +1279,16 @@ upcie_ipc_conn_region_info(struct upcie_ipc_conn *conn, uint32_t dev_index, uint
 /**
  * Reset a device, as VFIO_DEVICE_RESET
  *
- * A server resets a device only for a client that is its only user.
+ * A server resets a device only for a client that is its only user, and one
+ * reset of a device at a time.
  *
- * @return 0 on success, -EBUSY when another client uses the device, negative
- *         errno as upcie_ipc_conn_request()
+ * A return of 0 does not mean that UPCIE_IPC_DEV_FLAG_FAILED is clear: a
+ * failure that the server marked after the reset began stays, and the status
+ * of UPCIE_IPC_OP_STATUS shows it.
+ *
+ * @return 0 on success, -EBUSY when another client uses the device or
+ *         another reset of the device is in progress, after which the caller
+ *         may send the reset again, negative errno as upcie_ipc_conn_request()
  */
 static inline int
 upcie_ipc_conn_device_reset(struct upcie_ipc_conn *conn, uint32_t dev_index)
