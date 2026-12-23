@@ -244,8 +244,8 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 /** In conn->aspaces[], a device that the client is not attached to */
 #define UPCIE_SERVER_ASPACE_NONE UINT8_MAX
 UPCIE_STATIC_ASSERT(UPCIE_SERVER_ASPACES_MAX <= UPCIE_SERVER_ASPACE_NONE, "aspaces")
-#define UPCIE_SERVER_ASPACE_HEAP \
-	0x1U ///< The address space holds the heap where its description says
+/** The address space holds the heap where its description says */
+#define UPCIE_SERVER_ASPACE_HEAP 0x1U
 /** The device's addresses in it reach the bus untranslated by an IOMMU, as a GPU's without one */
 #define UPCIE_SERVER_ASPACE_UNTRANSLATED 0x2U
 
