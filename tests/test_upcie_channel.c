@@ -4287,6 +4287,7 @@ struct done_later {
 	struct upcie_server *srv;
 	struct upcie_server_conn *conn;
 	int err;
+	int answered; ///< Set once upcie_server_done() returned
 };
 
 static void *
@@ -4296,6 +4297,7 @@ done_main(void *arg)
 
 	usleep(20000);
 	d->err = upcie_server_done(d->srv, d->conn, 0);
+	__atomic_store_n(&d->answered, 1, __ATOMIC_RELEASE);
 	return NULL;
 }
 
@@ -6652,6 +6654,147 @@ out:
 }
 
 /**
+ * A reset answered on another thread frees the clients stranded before it
+ * there, while the thread that steps serves a client's UPCIE_IPC_OP_STATUS,
+ * which lists every client and mapping, and calls upcie_server_reclaim(), as
+ * a domain that resets on a thread of its own does; for ThreadSanitizer
+ */
+static int
+test_a_reset_answered_on_another_thread_frees_clients(void)
+{
+	static struct upcie_server srv;
+	static uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX] __attribute__((aligned(8)));
+	struct upcie_ipc_attach attach = {0};
+	struct upcie_ipc_hdr reset = {.op = UPCIE_IPC_OP_DEVICE_RESET,
+				      .nbytes = sizeof(reset),
+				      .flags = UPCIE_IPC_HDR_TYPE_COMMAND,
+				      .dev_index = 0};
+	struct upcie_server_conn *stranded[4], *b = NULL, *c;
+	struct done_later d = {.srv = &srv, .err = 1};
+	int sv[4][2], svb[2] = {-1, -1}, svc[2] = {-1, -1};
+	int fd, n, served = 0, ret = -1, started = 0;
+	pthread_t thr;
+
+	for (int i = 0; i < 4; ++i) {
+		sv[i][0] = sv[i][1] = -1;
+	}
+	fd = memfd_create("upcie-test-reset-thread", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, 4096) || upcie_server_init(&srv)) {
+		return -1;
+	}
+	g_aspace_srv = &srv;
+	g_released = g_aspaces_removed = 0;
+	g_kept_release_err = -EIO;
+	g_reset_ret = -EINPROGRESS;
+	srv.ndevs = 1;
+	// Bus Master Enable cannot be cleared either
+	srv.pci_sysfs = "/nonexistent/upcie-test-sysfs";
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = va_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	srv.domain = (struct upcie_server_domain){
+		.attach = aspace_per_client,
+		.release = kept_release,
+		.released = aspace_released,
+		.reset = reset_ret,
+		.sq_slot_nbytes = sizeof(struct req),
+		.cq_slot_nbytes = sizeof(struct cpl),
+		.channel_open = early_open,
+		.channel_close = early_close,
+	};
+	for (int i = 0; i < 4; ++i) {
+		stranded[i] = reset_client(&srv, sv[i]);
+		if (!stranded[i] || reset_strand(&srv, stranded[i], 0, fd, NULL)) {
+			printf("# FAILED: stranded client %d\n", i);
+			goto out;
+		}
+		upcie_server_release(&srv, stranded[i]);
+		if (!stranded[i]->stranded) {
+			printf("# FAILED: client %d is not stranded\n", i);
+			goto out;
+		}
+	}
+	b = reset_client(&srv, svb);
+	c = reset_client(&srv, svc);
+	if (!b || !c || (conn_attach(&srv, b, 0, &attach) < 0)) {
+		printf("# FAILED: the clients that reset and that asks for the status\n");
+		goto out;
+	}
+	// As after UPCIE_IPC_OP_VERSION, with room for the status of every client
+	c->version_done = 1;
+	c->msg_nbytes_max = 4096;
+	n = dispatch_owed(&srv, b, &reset);
+	d.conn = b;
+	if ((n != -EINPROGRESS) || pthread_create(&thr, NULL, done_main, &d)) {
+		printf("# FAILED: the owed reset; n(%d)\n", n);
+		goto out;
+	}
+	started = 1;
+	// Until the answer is in, and 200 commands past it
+	for (int i = 0, after = 0; after < 200; ++i) {
+		struct upcie_ipc_hdr status = {.op = UPCIE_IPC_OP_STATUS,
+					       .nbytes = sizeof(status),
+					       .flags = UPCIE_IPC_HDR_TYPE_COMMAND,
+					       .msg_id = (uint16_t)i};
+		const struct upcie_ipc_hdr *reply = (void *)buf;
+
+		if (upcie_ipc_send(svc[1], &status, NULL, 0) ||
+		    upcie_server_step(&srv, svc[0], POLLIN) ||
+		    (recv(svc[1], buf, sizeof(buf), 0) <= 0) ||
+		    (reply->flags & UPCIE_IPC_HDR_FLAG_ERROR) ||
+		    (upcie_server_reclaim(&srv) < 0)) {
+			printf("# FAILED: the status during the answer; i(%d) error(%u)\n", i,
+			       reply->error);
+			goto out;
+		}
+		served += !__atomic_load_n(&d.answered, __ATOMIC_ACQUIRE);
+		after += __atomic_load_n(&d.answered, __ATOMIC_ACQUIRE);
+	}
+	pthread_join(thr, NULL);
+	started = 0;
+	// Commands served before the answer, so that the two threads overlapped
+	if (d.err || (served < 10) || (g_released != 4)) {
+		printf("# FAILED: the answer on another thread; err(%d) served(%d) released(%u)\n",
+		       d.err, served, g_released);
+		goto out;
+	}
+	for (int i = 0; i < 4; ++i) {
+		if (stranded[i]->stranded || stranded[i]->maps) {
+			printf("# FAILED: client %d is still stranded\n", i);
+			goto out;
+		}
+	}
+	ret = 0;
+out:
+	if (started) {
+		pthread_join(thr, NULL);
+	}
+	g_kept_release_err = 0;
+	g_reset_ret = 0;
+	// upcie_server_term() waits for what is still owed
+	if (b && b->owed) {
+		upcie_server_done(&srv, b, -EIO);
+	}
+	if (b) {
+		upcie_server_release(&srv, b);
+	}
+	for (int i = 0; i < 4; ++i) {
+		if (sv[i][1] >= 0) {
+			close(sv[i][1]);
+		}
+	}
+	for (int *s2[] = {svb, svc}, i = 0; i < 2; ++i) {
+		if (s2[i][1] >= 0) {
+			close(s2[i][1]);
+		}
+	}
+	upcie_server_term(&srv);
+	close(fd);
+	return ret;
+}
+
+/**
  * A client attached to devices 0 and 1, whose release fails and whose stop
  * fails for both. The base clears Bus Master Enable of device 0, which has a
  * configuration space, and marks it failed; device 1 has none, so device 1 is
@@ -7311,6 +7454,8 @@ main(void)
 		 test_a_stranded_client_ends_once_its_devices_are_reset},
 		{"a_reset_frees_the_clients_stranded_before_it",
 		 test_a_reset_frees_the_clients_stranded_before_it},
+		{"a_reset_answered_on_another_thread_frees_clients",
+		 test_a_reset_answered_on_another_thread_frees_clients},
 		{"a_failure_marked_during_a_reset_outlasts_it",
 		 test_a_failure_marked_during_a_reset_outlasts_it},
 		{"a_device_whose_bus_master_was_cleared_is_stopped",
