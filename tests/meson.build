@@ -14,6 +14,10 @@ hwfree_sources = files(
   'test_upcie_server_status.c',
   'test_upcie_ipc_conform.c',
 )
+# test_upcie_server_fuzz waits for each reply before it sends the next
+# message, so its run time grows with the load on the host, as under a
+# sanitizer with more runnable threads than CPUs
+hwfree_timeouts = {'test_upcie_server_fuzz': 120}
 foreach src : hwfree_sources
   exe = executable(
     fs.stem(src),
@@ -21,7 +25,7 @@ foreach src : hwfree_sources
     dependencies: upcie_ipc_dep,
     install: true,
   )
-  test(fs.stem(src), exe)
+  test(fs.stem(src), exe, timeout: hwfree_timeouts.get(fs.stem(src), 30))
 endforeach
 
 # A program to be pointed at an NVMe controller, driven by the tasks under cijoe/
