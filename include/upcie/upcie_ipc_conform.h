@@ -379,6 +379,8 @@ upcie_ipc_conform_version_cmd(struct upcie_ipc_version *v, uint32_t flags)
 /**
  * Connect and settle the version, checking the reply as section 6 says
  *
+ * @param cf The checks' state, with the path and the timeout
+ * @param flags The flags of the UPCIE_IPC_OP_VERSION command
  * @param reply_flags Set to the flags of the reply
  *
  * @return The connected socket, or -1 with cf->why set
@@ -1141,8 +1143,13 @@ upcie_ipc_conform_checks(size_t *n)
  * Run the checks named in names against the server listening at path, in the order
  * upcie_ipc_conform_checks() gives, each once however often it is named
  *
+ * @param path The path of the server's socket
+ * @param timeout_ms How long a check waits for a reply or a close; 0 for
+ *                   UPCIE_IPC_CONFORM_TIMEOUT_MS
  * @param names The checks to run, or NULL for every check
  * @param nnames The number of names
+ * @param report Called once per check that runs
+ * @param arg Passed to report
  *
  * @return The number of checks that failed, -EINVAL when a name is not a check, or a negative
  *         errno when no connection could be made; on an error no check ran
@@ -1199,9 +1206,11 @@ upcie_ipc_conform_run_only(const char *path, int timeout_ms, const char *const *
 /**
  * Run every check against the server listening at path
  *
+ * @param path The path of the server's socket
  * @param timeout_ms How long a check waits for a reply or a close; 0 for
  *                   UPCIE_IPC_CONFORM_TIMEOUT_MS
  * @param report Called once per check
+ * @param arg Passed to report
  *
  * @return The number of checks that failed, or a negative errno when no connection could be
  *         made, before any check ran

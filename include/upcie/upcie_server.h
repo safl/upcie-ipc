@@ -5001,6 +5001,9 @@ upcie_server_use_iommufd(struct upcie_server *srv, struct iommufd *iommufd,
  * IOVA is served under UPCIE_IPC_IOVA_POLICY_ALLOC. Call this after the
  * devices are open, by when a type1 container has mapped the memory.
  *
+ * @param srv The server
+ * @param aspace The address space that upcie_aspace_open() opened; the server
+ *               keeps a pointer into it, so it stays open while served
  * @param iova_policy UPCIE_IPC_IOVA_POLICY_VA or UPCIE_IPC_IOVA_POLICY_ALLOC
  *                    for an iommufd; the others take theirs from the kind
  * @param pass_fd     For an iommufd or a type1 container, whether

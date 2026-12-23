@@ -431,6 +431,12 @@ upcie_ipc_mem_populate(void *vaddr, uint64_t nbytes)
  * Report memory of this process by its physical addresses, one per granule of
  * the registry, for an address space without an IOMMU
  *
+ * @param mem The client's memory state, whose registry gives the granule
+ * @param vaddr Start of the memory, which is faulted in for writing first
+ * @param nbytes Length of the memory
+ * @param flags UPCIE_IPC_DMA_MAP_FLAG_READ and UPCIE_IPC_DMA_MAP_FLAG_WRITE, as
+ *              the devices may use the memory; other flags are ignored
+ * @param map Given the IOVA of the first granule and the region handle
  * @param desc Set to a description of the addresses, for the caller to adopt
  *             and free
  *
