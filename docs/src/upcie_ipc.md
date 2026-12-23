@@ -1503,9 +1503,12 @@ leave the client's mappings, heap allocations and memory of a device in place
 rather than give the IOVAs of that memory to another client while the device
 reaches the memory. When the domain's release failed, that memory MUST stay in
 place until the held regions are let go and every device the client was
-attached to is removed, or until the server ends. Otherwise that memory MUST
-stay in place until the held regions are let go. Stopping the device also stops
-the device for the device's other clients; the cleanup has that cost.
+attached to is removed or has been reset with a reset that succeeded, or until
+the server ends. A reset that succeeds leaves the device with no queue or other
+DMA set up before the reset, so the device reaches none of that memory.
+Otherwise that memory MUST stay in place until the held regions are let go.
+Stopping the device also stops the device for the device's other clients; the
+cleanup has that cost.
 
 ## 11. Channels
 

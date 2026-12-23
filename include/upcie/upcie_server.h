@@ -316,7 +316,12 @@ struct upcie_server_conn {
 	 * or at the last upcie_server_reclaim(); see upcie_server_reclaim()
 	 */
 	int stranded;
-	int unstopped; ///< Its release failed and no stop took; see upcie_server_reclaim()
+	/**
+	 * Its release failed and no stop took: the devices it attached to, a bit
+	 * per device index, that may still reach its memory, until removed or
+	 * reset; see upcie_server_reclaim()
+	 */
+	uint64_t unstopped;
 	struct upcie_server_out *out_head; ///< The outbox, oldest first; NULL when empty
 	struct upcie_server_out *out_tail; ///< Its newest
 	uint32_t nout;                     ///< Messages in it
@@ -654,7 +659,11 @@ struct upcie_server_domain {
 
 	/**
 	 * Reset a device; 0 or a negative errno. When NULL, the base resets a
-	 * device of upcie_server_dev_add() with upcie_device_reset()
+	 * device of upcie_server_dev_add() with upcie_device_reset(). Return 0
+	 * only when the device has no queue or other DMA set up before the
+	 * reset, as after a function reset: the base then ends a client whose
+	 * release and stop failed, and whose memory only this device could
+	 * still reach; see upcie_server_reclaim()
 	 */
 	int (*reset)(void *arg, uint32_t dev_index);
 
@@ -2318,7 +2327,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 			    "stop(%d)",
 			    conn->id, held, failed, err);
 		conn->stranded = keep_memory && !held;
-		conn->unstopped = keep_memory && failed;
+		conn->unstopped = (keep_memory && failed) ? conn->devs : 0;
 		// The domain's stop may have put the last hold already
 		held = keep_memory || upcie_server_regions_held(conn);
 		conn->kept = held;
@@ -2393,6 +2402,23 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 }
 
 /**
+ * Whether a device that may still reach the memory of a client whose release
+ * failed is present
+ */
+static inline int
+upcie_server_unstopped_present(const struct upcie_server *srv,
+			       const struct upcie_server_conn *conn)
+{
+	for (uint32_t d = 0; d < srv->ndevs; ++d) {
+		if ((conn->unstopped & (1ULL << d)) && upcie_server_dev_present(srv, d)) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/**
  * Finish the release of the clients that were kept when they went
  *
  * Their mappings, channels and slots were kept. The domain calls this after
@@ -2406,11 +2432,14 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
  *
  * A client whose release failed, and whose devices could not be stopped, keeps
  * its memory in place while a region of it is held or a device it attached to
- * is present, since the base cannot tell whether that device still reaches the
- * memory. Such a client with no region held is stranded and not counted in the
- * return value; each call looks at its devices again, and once none is
- * present, as after upcie_server_dev_remove(), ends the client as the others.
- * upcie_server_term() calls released for a client still stranded.
+ * is present and has not been reset since, since the base cannot tell whether
+ * that device still reaches the memory. Such a client with no region held is
+ * stranded and not counted in the return value; each call looks at its
+ * devices again, and once none is present, as after upcie_server_dev_remove(),
+ * ends the client as the others. A reset that succeeds, of the last such
+ * device, ends a stranded client when the reset is answered, on the thread
+ * that answers it. upcie_server_term() calls released for a client still
+ * stranded.
  *
  * @return The number of clients whose release was finished, or a negative
  *         errno of pthread_mutex_lock()
@@ -2435,13 +2464,7 @@ upcie_server_reclaim(struct upcie_server *srv)
 
 		// Every stranded client is unstopped, so its devices are looked at again
 		if (conn->kept && !upcie_server_regions_held(conn)) {
-			conn->stranded = 0;
-			for (uint32_t d = 0; conn->unstopped && (d < srv->ndevs); ++d) {
-				if ((conn->devs & (1ULL << d)) &&
-				    upcie_server_dev_present(srv, d)) {
-					conn->stranded = 1;
-				}
-			}
+			conn->stranded = upcie_server_unstopped_present(srv, conn);
 			if (conn->stranded) {
 				continue;
 			}
@@ -2457,6 +2480,29 @@ upcie_server_reclaim(struct upcie_server *srv)
 	}
 
 	return n;
+}
+
+/**
+ * After a reset of the device dev_index succeeded, with the base's lock held:
+ * clear the device's failure, and end each stranded client that only this
+ * device could still reach, as the device reaches none of its memory now
+ */
+static inline void
+upcie_server_dev_reset_done(struct upcie_server *srv, uint32_t dev_index)
+{
+	srv->devs[dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		struct upcie_server_conn *conn = &srv->conns[i];
+
+		conn->unstopped &= ~(1ULL << dev_index);
+		if (!conn->stranded || upcie_server_unstopped_present(srv, conn)) {
+			continue;
+		}
+		conn->stranded = 0;
+		conn->unstopped = 0;
+		conn->kept = 0;
+		upcie_server_release_finish(srv, conn, 0);
+	}
 }
 
 /**
@@ -3395,7 +3441,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			if (err) {
 				return err;
 			}
-			srv->devs[cmd.dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+			upcie_server_dev_reset_done(srv, cmd.dev_index);
 			return (int)sizeof(*msg);
 		}
 
@@ -4250,8 +4296,9 @@ upcie_server_step(struct upcie_server *srv, int fd, short revents)
 
 /**
  * Do what the owed command does once answered with err: a reset that
- * succeeded clears the device's failure, and a destroy frees its channel only
- * when it succeeded, as when answered at once
+ * succeeded clears the device's failure and ends the clients stranded on the
+ * device, and a destroy frees its channel only when it succeeded, as when
+ * answered at once
  */
 static inline void
 upcie_server_owed_answered(struct upcie_server *srv, struct upcie_server_conn *conn, int err)
@@ -4264,7 +4311,7 @@ upcie_server_owed_answered(struct upcie_server *srv, struct upcie_server_conn *c
 	}
 	if (!err && !conn->closing && (conn->owed_cmd.op == UPCIE_IPC_OP_DEVICE_RESET) &&
 	    (conn->owed_cmd.dev_index < srv->ndevs)) {
-		srv->devs[conn->owed_cmd.dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+		upcie_server_dev_reset_done(srv, conn->owed_cmd.dev_index);
 	}
 }
 

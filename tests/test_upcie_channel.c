@@ -5853,6 +5853,138 @@ dispatch_owed(struct upcie_server *srv, struct upcie_server_conn *conn, struct u
 	return n;
 }
 
+static int g_reset_ret; ///< What reset_ret() returns
+
+static int
+reset_ret(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index))
+{
+	return g_reset_ret;
+}
+
+/**
+ * A client whose release failed, and whose devices 0 and 1 could not be
+ * stopped, stays stranded through a reset of device 1 that fails and through a
+ * reset of device 0 that succeeds, since device 1 may still reach its memory.
+ * A reset of device 1 that the domain answers later, with success, ends the
+ * client when answered: its channel and region table are freed, its mapping is
+ * unmapped, and released is called
+ */
+static int
+test_a_stranded_client_ends_once_its_devices_are_reset(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_channel_info cmd = {.hdr = {.op = UPCIE_IPC_OP_CHANNEL_CREATE}};
+	struct upcie_ipc_dma_map map = {.flags = UPCIE_IPC_DMA_MAP_FLAG_READ,
+					.address = 0x40000000,
+					.size = 4096,
+					.page_size = 4096,
+					.argsz = sizeof(map) - sizeof(map.hdr)};
+	struct upcie_ipc_hdr reset = {0};
+	struct upcie_ipc_attach attach = {0};
+	struct upcie_server_conn *a, *b;
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0, unmaps;
+	int sv[2] = {-1, -1}, sv2[2] = {-1, -1};
+	int fd, n, ret = -1;
+
+	fd = memfd_create("upcie-test-stranded-reset", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, 4096) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0]) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) || upcie_server_adopt(&srv, sv2[0])) {
+		return -1;
+	}
+	a = &srv.conns[0];
+	b = &srv.conns[1];
+	a->fds_max = UPCIE_IPC_FDS_MAX;
+	g_aspace_srv = &srv;
+	g_released = g_aspaces_removed = 0;
+	g_kept_release_err = -EIO;
+	srv.ndevs = 2;
+	// Bus Master Enable cannot be cleared either
+	srv.pci_sysfs = "/nonexistent/upcie-test-sysfs";
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = va_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	srv.domain = (struct upcie_server_domain){
+		.attach = aspace_per_client,
+		.release = kept_release,
+		.released = aspace_released,
+		.reset = reset_ret,
+		.sq_slot_nbytes = sizeof(struct req),
+		.cq_slot_nbytes = sizeof(struct cpl),
+		.channel_open = early_open,
+		.channel_close = early_close,
+	};
+	if ((conn_attach(&srv, a, 0, &attach) < 0) || (conn_attach(&srv, a, 1, &attach) < 0) ||
+	    (conn_cmd(&srv, a, &map.hdr, UPCIE_IPC_OP_DMA_MAP, sizeof(map), 0, fd) < 0) ||
+	    (upcie_server_channel_create(&srv, a, &cmd, sizeof(cmd), reply_fds, &reply_nfds) <
+	     0)) {
+		printf("# FAILED: attach, map, and create a channel\n");
+		goto out;
+	}
+	for (uint32_t i = 0; i < reply_nfds; ++i) {
+		close(reply_fds[i]);
+	}
+	upcie_server_release(&srv, a);
+	if ((conn_attach(&srv, b, 0, &attach) < 0) || (conn_attach(&srv, b, 1, &attach) < 0) ||
+	    !a->stranded) {
+		printf("# FAILED: another client attaches to both devices; stranded(%d)\n",
+		       a->stranded);
+		goto out;
+	}
+	pthread_mutex_lock(&g_dom.lock);
+	unmaps = g_dom.counts.unmaps;
+	pthread_mutex_unlock(&g_dom.lock);
+
+	g_reset_ret = -EIO;
+	n = conn_cmd(&srv, b, &reset, UPCIE_IPC_OP_DEVICE_RESET, sizeof(reset), 1, -1);
+	if ((n != -EIO) || !a->stranded || !a->maps || g_released) {
+		printf("# FAILED: a reset of device 1 that failed; n(%d) stranded(%d)\n", n,
+		       a->stranded);
+		goto out;
+	}
+	g_reset_ret = 0;
+	n = conn_cmd(&srv, b, &reset, UPCIE_IPC_OP_DEVICE_RESET, sizeof(reset), 0, -1);
+	if ((n < 0) || !a->stranded || !a->kept || !a->maps || !a->channels[0] || g_released ||
+	    (upcie_server_reclaim(&srv) != 0) || !a->stranded) {
+		printf("# FAILED: a reset of device 0 alone; n(%d) stranded(%d)\n", n,
+		       a->stranded);
+		goto out;
+	}
+	g_reset_ret = -EINPROGRESS;
+	reset = (struct upcie_ipc_hdr){.op = UPCIE_IPC_OP_DEVICE_RESET,
+				       .nbytes = sizeof(reset),
+				       .flags = UPCIE_IPC_HDR_TYPE_COMMAND,
+				       .dev_index = 1};
+	n = dispatch_owed(&srv, b, &reset);
+	if ((n != -EINPROGRESS) || !a->stranded || g_released) {
+		printf("# FAILED: a reset of device 1 answered later; n(%d)\n", n);
+		goto out;
+	}
+	n = upcie_server_done(&srv, b, 0);
+	pthread_mutex_lock(&g_dom.lock);
+	unmaps = g_dom.counts.unmaps - unmaps;
+	pthread_mutex_unlock(&g_dom.lock);
+	if (n || a->kept || a->stranded || a->unstopped || a->channels[0] || a->maps ||
+	    (unmaps != 1) || (g_released != 1) || (g_aspaces_removed != 1)) {
+		printf("# FAILED: the reset of device 1 answered; n(%d) stranded(%d) unmaps(%u) "
+		       "released(%u) removed(%u)\n",
+		       n, a->stranded, unmaps, g_released, g_aspaces_removed);
+		goto out;
+	}
+	ret = 0;
+out:
+	g_kept_release_err = 0;
+	g_reset_ret = 0;
+	upcie_server_release(&srv, b);
+	close(sv[1]);
+	close(sv2[1]);
+	close(fd);
+	upcie_server_term(&srv);
+	return ret;
+}
+
 /**
  * A domain that answers a reset or a channel's destroy later has the same
  * effect as one that answers at once: a failed destroy keeps the channel, and
@@ -6321,6 +6453,8 @@ main(void)
 		{"a_late_put_outlives_the_client", test_a_late_put_outlives_the_client},
 		{"a_stranded_client_ends_once_its_device_is_removed",
 		 test_a_stranded_client_ends_once_its_device_is_removed},
+		{"a_stranded_client_ends_once_its_devices_are_reset",
+		 test_a_stranded_client_ends_once_its_devices_are_reset},
 		{"a_kept_client_at_the_end_of_the_server",
 		 test_a_kept_client_at_the_end_of_the_server},
 		{"a_peers_descriptors_go_to_fd_close", test_a_peers_descriptors_go_to_fd_close},
