@@ -4287,7 +4287,6 @@ struct done_later {
 	struct upcie_server *srv;
 	struct upcie_server_conn *conn;
 	int err;
-	int answered; ///< Set once upcie_server_done() returned
 };
 
 static void *
@@ -4297,7 +4296,6 @@ done_main(void *arg)
 
 	usleep(20000);
 	d->err = upcie_server_done(d->srv, d->conn, 0);
-	__atomic_store_n(&d->answered, 1, __ATOMIC_RELEASE);
 	return NULL;
 }
 
@@ -6653,11 +6651,76 @@ out:
 	return ret;
 }
 
+/** What the main thread of the test below shares with the thread that calls upcie_server_done() */
+static struct overlap {
+	struct upcie_server *srv;
+	struct upcie_server_conn *conn;
+	int err;
+	int answered; ///< Set once upcie_server_done() returned
+	int overlapped; ///< Set when the main thread served 10 commands before the answer
+	int waited; ///< Set by the first call of overlap_released(), which waits
+	int unlocked; ///< Set when the main thread served two commands during that wait
+	int failed; ///< Set when the main thread failed and joins overlap_done_main()
+	uint32_t served; ///< Commands the main thread has served
+} g_overlap;
+
 /**
- * A reset answered on another thread frees the clients stranded before it
- * there, while the thread that steps serves a client's UPCIE_IPC_OP_STATUS,
- * which lists every client and mapping, and calls upcie_server_reclaim(), as
- * a domain that resets on a thread of its own does; for ThreadSanitizer
+ * Call upcie_server_done() once the main thread has served 10 commands, has failed, or has
+ * served fewer after 10000 calls of usleep(1000)
+ */
+static void *
+overlap_done_main(void *UPCIE_UNUSED(arg))
+{
+	for (int i = 0; i < 10000; ++i) {
+		if (__atomic_load_n(&g_overlap.served, __ATOMIC_ACQUIRE) >= 10) {
+			g_overlap.overlapped = 1;
+			break;
+		}
+		if (__atomic_load_n(&g_overlap.failed, __ATOMIC_ACQUIRE)) {
+			break;
+		}
+		usleep(1000);
+	}
+	g_overlap.err = upcie_server_done(g_overlap.srv, g_overlap.conn, 0);
+	__atomic_store_n(&g_overlap.answered, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+/**
+ * Call aspace_released(). The first call waits, for 50 calls of usleep(1000), for the main thread
+ * to serve two commands. upcie_server_done() calls domain.released() with srv->lock held, so the
+ * main thread serves at most the one command it had already finished, and the first call waits
+ * all 50 calls. If upcie_server_done() frees the clients without srv->lock, the main thread is
+ * not blocked, and the first call sets g_overlap.unlocked once the main thread has served two
+ * commands within the 50 calls.
+ */
+static void
+overlap_released(void *arg, struct upcie_server_conn *conn)
+{
+	if (!g_overlap.waited) {
+		uint32_t from = __atomic_load_n(&g_overlap.served, __ATOMIC_ACQUIRE);
+
+		g_overlap.waited = 1;
+		for (int i = 0; i < 50; ++i) {
+			if (__atomic_load_n(&g_overlap.served, __ATOMIC_ACQUIRE) >= from + 2) {
+				g_overlap.unlocked = 1;
+				break;
+			}
+			usleep(1000);
+		}
+	}
+	aspace_released(arg, conn);
+}
+
+/**
+ * upcie_server_done() called on a second thread for an owed UPCIE_IPC_OP_DEVICE_RESET frees, on
+ * that thread, the clients stranded before the reset began. A domain that resets a device on a
+ * thread of its own calls upcie_server_done() on that thread while its main thread serves other
+ * clients. In the test, the main thread serves UPCIE_IPC_OP_STATUS, which reads every connection
+ * and lists every mapping, and calls upcie_server_reclaim(). The test fails when the main thread
+ * serves two commands during the first call of overlap_released(), which the main thread can do
+ * only when upcie_server_done() frees the clients without srv->lock. The test is run under
+ * ThreadSanitizer to find any other access made without srv->lock.
  */
 static int
 test_a_reset_answered_on_another_thread_frees_clients(void)
@@ -6670,9 +6733,8 @@ test_a_reset_answered_on_another_thread_frees_clients(void)
 				      .flags = UPCIE_IPC_HDR_TYPE_COMMAND,
 				      .dev_index = 0};
 	struct upcie_server_conn *stranded[4], *b = NULL, *c;
-	struct done_later d = {.srv = &srv, .err = 1};
 	int sv[4][2], svb[2] = {-1, -1}, svc[2] = {-1, -1};
-	int fd, n, served = 0, ret = -1, started = 0;
+	int fd, n, ret = -1, started = 0;
 	pthread_t thr;
 
 	for (int i = 0; i < 4; ++i) {
@@ -6684,6 +6746,7 @@ test_a_reset_answered_on_another_thread_frees_clients(void)
 	}
 	g_aspace_srv = &srv;
 	g_released = g_aspaces_removed = 0;
+	g_overlap = (struct overlap){.srv = &srv, .err = 1};
 	g_kept_release_err = -EIO;
 	g_reset_ret = -EINPROGRESS;
 	srv.ndevs = 1;
@@ -6696,7 +6759,7 @@ test_a_reset_answered_on_another_thread_frees_clients(void)
 	srv.domain = (struct upcie_server_domain){
 		.attach = aspace_per_client,
 		.release = kept_release,
-		.released = aspace_released,
+		.released = overlap_released,
 		.reset = reset_ret,
 		.sq_slot_nbytes = sizeof(struct req),
 		.cq_slot_nbytes = sizeof(struct cpl),
@@ -6721,12 +6784,12 @@ test_a_reset_answered_on_another_thread_frees_clients(void)
 		printf("# FAILED: the clients that reset and that asks for the status\n");
 		goto out;
 	}
-	// As after UPCIE_IPC_OP_VERSION, with room for the status of every client
+	// As after UPCIE_IPC_OP_VERSION, with room for every mapping in the status
 	c->version_done = 1;
 	c->msg_nbytes_max = 4096;
 	n = dispatch_owed(&srv, b, &reset);
-	d.conn = b;
-	if ((n != -EINPROGRESS) || pthread_create(&thr, NULL, done_main, &d)) {
+	g_overlap.conn = b;
+	if ((n != -EINPROGRESS) || pthread_create(&thr, NULL, overlap_done_main, NULL)) {
 		printf("# FAILED: the owed reset; n(%d)\n", n);
 		goto out;
 	}
@@ -6748,15 +6811,14 @@ test_a_reset_answered_on_another_thread_frees_clients(void)
 			       reply->error);
 			goto out;
 		}
-		served += !__atomic_load_n(&d.answered, __ATOMIC_ACQUIRE);
-		after += __atomic_load_n(&d.answered, __ATOMIC_ACQUIRE);
+		__atomic_add_fetch(&g_overlap.served, 1, __ATOMIC_RELEASE);
+		after += __atomic_load_n(&g_overlap.answered, __ATOMIC_ACQUIRE);
 	}
 	pthread_join(thr, NULL);
 	started = 0;
-	// Commands served before the answer, so that the two threads overlapped
-	if (d.err || (served < 10) || (g_released != 4)) {
-		printf("# FAILED: the answer on another thread; err(%d) served(%d) released(%u)\n",
-		       d.err, served, g_released);
+	if (g_overlap.err || !g_overlap.overlapped || g_overlap.unlocked || (g_released != 4)) {
+		printf("# FAILED: the answer; err(%d) overlap(%d) unlocked(%d) released(%u)\n",
+		       g_overlap.err, g_overlap.overlapped, g_overlap.unlocked, g_released);
 		goto out;
 	}
 	for (int i = 0; i < 4; ++i) {
@@ -6768,6 +6830,7 @@ test_a_reset_answered_on_another_thread_frees_clients(void)
 	ret = 0;
 out:
 	if (started) {
+		__atomic_store_n(&g_overlap.failed, 1, __ATOMIC_RELEASE);
 		pthread_join(thr, NULL);
 	}
 	g_kept_release_err = 0;
