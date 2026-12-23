@@ -660,10 +660,11 @@ struct upcie_server_domain {
 	/**
 	 * Reset a device; 0 or a negative errno. When NULL, the base resets a
 	 * device of upcie_server_dev_add() with upcie_device_reset(). Return 0
-	 * only when the device has no queue or other DMA set up before the
-	 * reset, as after a function reset: the base then ends a client whose
-	 * release and stop failed, and whose memory only this device could
-	 * still reach; see upcie_server_reclaim()
+	 * only when the device has no queue or other DMA state that was set up
+	 * before the reset, as after a function reset: the base then frees the
+	 * memory, channels and slot of a client whose release and stop failed,
+	 * and whose memory only this device could still reach; see
+	 * upcie_server_reclaim()
 	 */
 	int (*reset)(void *arg, uint32_t dev_index);
 
